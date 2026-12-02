@@ -14,45 +14,18 @@ filter list engine, records connection events, and optionally configures the OS
 
 ## Platform capabilities
 
-| Capability | Windows | Linux | Android |
+| Capability | Windows | Linux desktop | Android |
 |---|---|---|---|
-| DNS resolver (UDP/TCP) | implemented | implemented | core code only; no Android app wiring |
-| Filter list updates | `ureq`/native-tls with bootstrap DNS | `curl` subprocess | only the portable core code; unverified |
-| Connection monitor | Windows IP Helper | `/proc/net` | returns an empty list |
-| System DNS apply/reset | PowerShell DnsClient cmdlets | `resolvectl` | not implemented |
-| Packet (per-app) blocking | Windows Firewall | not implemented | not implemented |
+| DNS filtering | Local UDP/TCP resolver | Local UDP/TCP resolver | DNS-only VPN with UDP/TCP support |
+| Automatic lists | Rust engine and native TLS | Rust engine and native TLS | Rust engine and rustls |
+| System-wide DNS | Windows DnsClient | systemd-resolved | Android VPN consent |
+| Per-app firewall | Windows Firewall | DNS filtering only | DNS filtering only |
 
-The snapshot exposes `platform`, `firewall_supported`,
-`system_dns_supported`, and `connection_monitor_supported`. The dashboard disables Windows-only controls on
-platforms where the build cannot implement them, and labels the interface field
-as a Windows index or a Linux name.
+The Windows and Linux dashboard closes to the tray. **Quit Portmaster-Local** restores the recorded DNS settings. **Reset** also cancels future retries. Settings, rules and cached lists from earlier versions use the same per-user data directory.
 
-Linux and Android are DNS-filtering only in this version; nothing in the code
-blocks packets at the firewall level there. Android has no VPN service or
-tunnel integration, so other apps' DNS traffic is not intercepted by this app.
+On Windows, **Install at login** installs the elevated resolver and guard tasks. For the original one-time setup, quit the running app and run the installed executable with `--deploy` from an elevated terminal. This also sets Chromium DNS-over-HTTPS policy. A `--system-wide` login starts the app in the tray. Older scheduled tasks receive updated battery and execution-time settings on an elevated system-wide launch.
 
-## Background/tray mode and one-time setup
-
-- The GUI-subsystem build runs the DNS engine in the background. Closing the
-  dashboard hides it to the system tray instead of quitting. On Windows, click
-  the tray icon to reopen the dashboard; the tray menu has **Open dashboard**
-  and **Quit Portmaster-Local**. On Linux, tray click events are unsupported by
-  Tauri, so use the tray menu to reopen it.
-- A manual launch opens the dashboard. A `--system-wide` or `--deploy` launch
-  starts in the tray without showing the window. The login task uses
-  `--system-wide`, so it starts silently in the background.
-- Quitting from the tray restores the recorded system DNS and browser DoH
-  policy. The elevated `--dns-guard` task watches the main process and restores
-  the same state if the app crashes or is killed.
-- Installation is one-time. The NSIS installer installs the app and registers
-  an uninstaller once. Running `--deploy` once creates two persistent logon
-  tasks (`Portmaster-Local System DNS` and `Portmaster-Local DNS Guard`). At
-  login those tasks only start the already-installed exe; they do not reinstall
-  the app or recreate the tasks.
-- The app refuses to apply system DNS unless it owns UDP 53 and its upstream
-  self-test succeeds. Upstream DoH and filter hostnames are bootstrapped using
-  the prior recorded DNS servers, so the OS resolver cannot point back into the
-  local resolver and loop.
+The Android app uses a native Android control screen and foreground service. It routes a single virtual DNS address to the Rust engine and uses a small default set of ads, malware, phishing and allow lists. Network changes trigger a new upstream check. The dashboard displays loaded domains and blocked queries. Android Private DNS and app-specific encrypted DNS can affect which queries reach the VPN.
 
 ## Building on Windows
 
@@ -85,16 +58,15 @@ first installer build needs network access. MSI generation additionally needs
 the Windows VBSCRIPT/Windows Installer scripting engine. The NSIS installer was
 verified (`cargo tauri build --bundles nsis`) and is configured for
 `perMachine` installs, so it appears in Program Files with an uninstall entry.
-Silent per-machine install was verified (`setup.exe /S`, exit 0). A verified
-installer is kept at `../dist/Portmaster-Local_0.1.0_x64-setup.exe`. The MSI
+Silent per-machine install was verified (`setup.exe /S`, exit 0). Installers for the current version are in `../dist/`. The MSI
 build fails here at WiX ICE validation (`LGHT0217`); enabling the VBSCRIPT
 optional feature and retrying on a machine with the Windows Installer scripting
 engine is required for MSI.
 
-The repository contains only the portable source tree plus the installer; build
+The repository contains only the portable source tree plus the installers; build
 outputs (`target/`), offline caches (`.cargo/`, `.tools/`), test artifacts, and
 logs are excluded by `../.gitignore`. This is the handoff tree for the Windows,
-Linux (CachyOS), and future Android builds.
+Linux (CachyOS), and Android builds.
 
 ## Building on Linux
 
@@ -162,110 +134,35 @@ The `.deb` package is for Debian/Ubuntu; on CachyOS use the AppImage or the
 native build. `debtap` can convert the `.deb`, but that is not recommended for a
 rolling Arch system.
 
-## Building on Android
+## Building the Android APK
 
-Tauri's Android target needs the Android SDK, NDK (side by side), SDK build
-tools, command-line tools, and a JDK compatible with Android Studio's Gradle.
-Set `ANDROID_HOME` and `NDK_HOME`, then:
+Use a Linux x86-64 build host with Rust, a JDK, Android platform 35, SDK build-tools 35, NDK r27d or newer, and `zip`. The Android project builds directly with the SDK tools. Its Cargo lockfile is under `android/native/`.
 
-```bash
-rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-cargo install tauri-cli --version "^2.0.0"
-cargo tauri android init   # generates the Android Studio project
-cargo tauri android build --apk   # or --aab for Play Store
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+export ANDROID_PLATFORM="$ANDROID_HOME/platforms/android-35"
+export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+export APK_KEYSTORE=/path/to/private-signing-key.p12
+export APK_STORE_PASS_FILE=/path/to/private-password-file
+export APK_KEY_ALIAS=portmaster
+bash android/build-apk.sh
 ```
 
-Android packaging is **not verified**: this machine has only the
-`x86_64-pc-windows-msvc` Rust target installed, no Android SDK/NDK, and the
-Tauri mobile project has not been initialized. It also needs an Android VPN or
-tunnel design before it can filter other applications' DNS, which is outside
-this app's current desktop-window architecture.
+Use a PKCS12 keystore with the same key and store password. The script verifies the APK signature and prints its supported architectures. The default output directory is `android/target/apk`. Android updates require the same signing key as the installed copy. Keep the key and password outside the repository.
 
-On Android, resolve the data directory explicitly with
-`PORTMASTER_LOCAL_DATA_DIR` pointing at an app-private writable directory;
-the desktop `APPDATA` and `HOME/.local/share` conventions are not reliable
-there.
+## Testing DNS recovery
 
-## CI
+```sh
+cargo test --locked --workspace
+cargo test --locked -p portmaster-core --test dns_recovery -- --ignored
+```
 
-A GitHub Actions workflow is provided at
-`../.github/workflows/portmaster-local-ci.yml` (repository root assumed to be
-the workspace root). It runs:
-
-- Windows: `cargo test --workspace` and a release build
-- Linux: installs Tauri dependencies, tests the core crate, and builds
-- Android: `cargo check -p portmaster-core --target aarch64-linux-android`
-  (a core compile check only; APK builds need the SDK/NDK, which the workflow
-  does not install)
-
-## Verification status
-
-Executed:
-
-- Windows: `cargo test --workspace` — **83** tests passed in
-  `portmaster-core` and 6 bridge-contract tests passed in
-  `portmaster-local` (0 failed); the release build produced
-  `target/release/portmaster-local.exe` (8,732,160 bytes).
-- Windows NSIS installer: `cargo tauri build --bundles nsis` succeeded,
-  producing a 2,157,961-byte per-machine installer. The installed copy is
-  `C:\Program Files\Portmaster-Local\portmaster-local.exe`, and the installer
-  carries the same verified build.
-- Live verification (2026-11-14, elevated): system DNS applied to `127.0.0.1`;
-  `example.com` resolved and HTTP returned 200; NSFW domain `rule34.xxx` was
-  blocked by the local resolver. Forcing Windows DNS back to the router was
-  automatically corrected by the DNS supervisor within roughly ten seconds,
-  with filtering and internet still working. A hard kill restored
-  `192.168.1.1`/`192.168.68.1` and internet in about five seconds; relaunching
-  `--system-wide` re-applied DNS and blocking. Helper PowerShell/schtasks
-  processes now use `CREATE_NO_WINDOW`, so the supervisor checks no longer pop
-  visible console windows.
-- The temporary PowerShell minute supervisor was removed; only the app and
-  elevated DNS-guard scheduled tasks remain.
-- Linux (Fedora 44/WSL): `cargo test -p portmaster-core` — 51 tests passed;
-  `cargo build -p portmaster-local --release` succeeded; `cargo tauri build
-  --bundles deb,appimage` produced a 2.91 MiB `.deb` and a 107.83 MiB AppImage.
-  The AppImage runtime was exercised with `--appimage-extract` and extracted
-  successfully. Artifacts are under `.tmp/linux-bundles/`.
-- GUI runtime: a full-access launch on 2026-11-08 rendered the connected
-  dashboard and passed the in-page IPC/command self-test (snapshot, settings,
-  app rule, custom domain, DNS report, filter update). The check captured zero
-  console errors and produced `.t4-verification/dashboard.png`. The first run
-  exposed CSP violations; the config now allows `connect-src ipc:
-  http://ipc.localhost` and inline style writes were replaced with CSS classes.
-  The `PrintWindow` helper failed because `System.Drawing.Common` is unavailable,
-  so the verified screenshot was captured through CDP.
-
-Not verified / blocked:
-
-- Windows MSI: `cargo tauri build --bundles msi` fails at WiX ICE validation
-  (`LGHT0217`, Windows Installer scripting engine unavailable in this session).
-  An older MSI file remains in the bundle directory but was not validated.
-  Starting the `msiserver` service did not resolve the ICE failure. A machine
-  with the Windows VBSCRIPT/Windows Installer scripting engine enabled should
-  retry the MSI build.
-- Android packaging: no Android SDK/NDK, no Android Rust target, and no Tauri
-  mobile project were available. Only the CI core compile check is specified;
-  APK generation remains unverified. Android also needs VPN/tunnel integration
-  before it can filter other apps.
-- Windows MSI and Android APK remain unverified; firewall rules and system DNS
-  apply/revert have been exercised live with cleanup (T2/T7).
+The second command needs permission to create a Linux network namespace. It uses a simulated adapter configuration and upstream DNS server inside that namespace. It checks port contention, UDP/TCP readiness, blocked and allowed queries, upstream loss, fallback, reapplication, and explicit reset.
 
 ## Runtime notes
 
-- `PORTMASTER_LOCAL_DATA_DIR` overrides the per-user data directory.
-- `PORTMASTER_LOCAL_APP_DIR` overrides the Tauri app data directory (used for WebView2 data).
-- The engine binds `127.0.0.1:53` by default; change `dns_port` if the port is
-  occupied or privileges are unavailable.
-- Applying or reverting system DNS changes the machine's resolver settings;
-  use the reset action or `resolvectl revert` to restore them.
-- Filter lists are fetched from public URLs with `ureq`/native-tls; updates require
-  network access and are skipped when offline.
-- Upstream filter hostnames are resolved through the DNS servers recorded
-  before `--deploy` points the OS at this app. Queries first use plain DNS to
-  those recorded servers for fast Windows DNS responses; DoH is the fallback.
-- The DNS supervisor checks the active interface and re-applies local DNS if
-  Windows/DHCP resets it. It only re-applies after an upstream self-test, and if
-  the upstream becomes unhealthy while local DNS is active it restores the
-  recorded pre-deployment DNS so internet is not broken.
-- Do not run `--deploy` at login. It is intended as a one-time elevated setup
-  step; at login the tasks run only `--system-wide` and `--dns-guard`.
+- `PORTMASTER_LOCAL_DATA_DIR` selects the desktop filter data directory. `PORTMASTER_LOCAL_APP_DIR` overrides Tauri app data.
+- System-wide desktop DNS needs port 53 on IPv4 loopback. A custom port can be used with clients configured to query that port directly.
+- PikaOS system-wide DNS integration requires the applications on the host to resolve through systemd-resolved. Check `resolvectl status` for the active link before using **Apply on active interface**. The Debian package grants the desktop binary the capability to bind port 53.
+- A failed list refresh keeps the cached list. The scheduler retries enabled sources automatically.

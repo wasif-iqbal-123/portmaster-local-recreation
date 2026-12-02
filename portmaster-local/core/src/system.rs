@@ -11,6 +11,10 @@ pub struct DnsConfig {
     pub interface: String,
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
+    #[serde(default)]
+    pub automatic_v4: Option<bool>,
+    #[serde(default)]
+    pub automatic_v6: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -19,6 +23,8 @@ struct DnsJson {
     ipv4: Vec<String>,
     #[serde(default)]
     ipv6: Vec<String>,
+    automatic_v4: Option<bool>,
+    automatic_v6: Option<bool>,
 }
 
 fn ps_quote(value: &str) -> String {
@@ -39,7 +45,7 @@ pub fn hide_window(_command: &mut Command) {}
 #[cfg(windows)]
 fn run_powershell_capture(command: &str) -> Result<String, String> {
     let mut process = Command::new("powershell.exe");
-    process.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+    process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference = 'Stop'; {command}") ]);
     hide_window(&mut process);
     let output = process
         .output()
@@ -91,6 +97,8 @@ fn parse_dns_json(output: &str) -> Result<DnsConfig, String> {
         interface: String::new(),
         ipv4: parsed.ipv4,
         ipv6: parsed.ipv6,
+        automatic_v4: parsed.automatic_v4,
+        automatic_v6: parsed.automatic_v6,
     })
 }
 
@@ -107,7 +115,7 @@ fn parse_default_interface(line: &str) -> Option<String> {
 pub fn active_interface() -> Result<String, String> {
     let output = run_powershell_capture(
         "$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | \
-         Sort-Object RouteMetric | Select-Object -First 1; \
+         Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
          if ($null -eq $route) { throw 'no default route found' }; \
          [string]$route.InterfaceIndex",
     )?;
@@ -196,7 +204,13 @@ pub fn capture_system_dns(interface: &str) -> Result<DnsConfig, String> {
         let output = run_powershell_capture(&format!(
             "$v4 = @(Get-DnsClientServerAddress -InterfaceIndex {index} -AddressFamily IPv4 -ErrorAction Stop | Select-Object -ExpandProperty ServerAddresses); \
              $v6 = @(Get-DnsClientServerAddress -InterfaceIndex {index} -AddressFamily IPv6 -ErrorAction Stop | Select-Object -ExpandProperty ServerAddresses); \
-             [pscustomobject]@{{ ipv4 = $v4; ipv6 = $v6 }} | ConvertTo-Json -Compress"
+             $guid = ([guid](Get-NetAdapter -IncludeHidden -InterfaceIndex {index}).InterfaceGuid).ToString('B'); \
+             $base = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'; \
+             $key4 = $base + 'Tcpip\\Parameters\\Interfaces\\' + $guid; \
+             $key6 = $base + 'Tcpip6\\Parameters\\Interfaces\\' + $guid; \
+             $a4 = [string]::IsNullOrWhiteSpace((Get-ItemProperty -LiteralPath $key4 -Name NameServer -ErrorAction SilentlyContinue).NameServer); \
+             $a6 = [string]::IsNullOrWhiteSpace((Get-ItemProperty -LiteralPath $key6 -Name NameServer -ErrorAction SilentlyContinue).NameServer); \
+             [pscustomobject]@{{ ipv4 = $v4; ipv6 = $v6; automatic_v4 = $a4; automatic_v6 = $a6 }} | ConvertTo-Json -Compress"
         ))?;
         let mut config = parse_dns_json(&output)?;
         config.interface = interface.to_string();
@@ -283,6 +297,19 @@ pub fn point_system_dns(interface: &str) -> Result<(), String> {
     }
 }
 
+/// Preserve a newer DHCP/VPN/user configuration if it has already replaced ours.
+pub fn restore_if_owned(saved: &DnsConfig) -> Result<(), String> {
+    let current = capture_system_dns(&saved.interface)?;
+    if points_to_local(&current) {
+        let mut prior = saved.clone();
+        // Older versions could record their own address on a repeated Apply.
+        prior.ipv4.retain(|s| s != "127.0.0.1");
+        prior.ipv6.retain(|s| s != "::1");
+        restore_system_dns(&prior)?;
+    }
+    Ok(())
+}
+
 /// Restore the exact servers captured before `apply_system_dns`.
 pub fn restore_system_dns(config: &DnsConfig) -> Result<(), String> {
     if config.interface.trim().is_empty() {
@@ -292,6 +319,17 @@ pub fn restore_system_dns(config: &DnsConfig) -> Result<(), String> {
     #[cfg(windows)]
     {
         let index = parse_index(&config.interface)?;
+        if let (Some(v4), Some(v6)) = (config.automatic_v4, config.automatic_v6) {
+            for (family, automatic, addresses) in [("IPv6", v6, &config.ipv6), ("IPv4", v4, &config.ipv4)] {
+                let args = if automatic || addresses.is_empty() {
+                    "-ResetServerAddresses".to_string()
+                } else {
+                    format!("-ServerAddresses {}", addresses.iter().map(|s| ps_quote(s)).collect::<Vec<_>>().join(","))
+                };
+                run_powershell_capture(&format!("Get-DnsClientServerAddress -InterfaceIndex {index} -AddressFamily {family} | Set-DnsClientServerAddress {args}"))?;
+            }
+            return Ok(());
+        }
         let mut addresses = config.ipv4.clone();
         addresses.extend(config.ipv6.iter().cloned());
         run_powershell_capture(&build_windows_set_command(index, &addresses))?;
@@ -375,6 +413,7 @@ mod tests {
             interface: "12".to_string(),
             ipv4: vec!["192.168.1.1".to_string()],
             ipv6: vec!["2001:db8::1".to_string()],
+            ..Default::default()
         };
         let text = serde_json::to_string(&config).unwrap();
         let parsed: DnsConfig = serde_json::from_str(&text).unwrap();
@@ -395,12 +434,14 @@ mod tests {
             interface: "16".to_string(),
             ipv4: vec!["127.0.0.1".to_string()],
             ipv6: vec![],
+            ..Default::default()
         };
         assert!(points_to_local(&local));
         let routed = DnsConfig {
             interface: "16".to_string(),
             ipv4: vec!["192.168.1.1".to_string()],
             ipv6: vec![],
+            ..Default::default()
         };
         assert!(!points_to_local(&routed));
     }

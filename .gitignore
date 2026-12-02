@@ -6,5 +6,5 @@ target/
 .t1-verification/
 .t2-verification/
 .t4-verification/
-src-tauri/gen/
+**/src-tauri/gen/
 *.log

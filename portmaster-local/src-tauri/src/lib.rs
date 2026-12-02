@@ -198,7 +198,7 @@ fn refresh_autostart_state(state: State<'_, AppState>) -> Result<bool, String> {
 /// Headless crash-safe guard mode (`--dns-guard`). Installed as an elevated
 /// logon task so killing or stopping the GUI cannot leave the machine's DNS
 /// pointed at a dead listener.
-pub fn run_guard() -> ! {
+pub fn run_guard() {
     portmaster_core::guard::run_guard(portmaster_core::config::data_dir())
 }
 
@@ -208,15 +208,42 @@ pub fn run() {
     let system_wide = args
         .iter()
         .any(|arg| arg == "--system-wide" || arg == "--deploy");
-    let background_mode = system_wide;
-
+    let background_mode = system_wide || args.iter().any(|arg| arg == "--recover");
+    let dir = portmaster_core::config::data_dir();
+    let mut owner = None;
+    for _ in 0..10 {
+        owner = portmaster_core::guard::try_lock(&dir, portmaster_core::guard::OWNER_LOCK)
+            .expect("could not lock the resolver data directory");
+        if owner.is_some() { break; }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let Some(_owner) = owner else {
+        if !background_mode { let _ = std::fs::write(dir.join("open-dashboard"), b""); }
+        return;
+    };
     let engine = Engine::load();
-    engine.set_system_wide(system_wide);
+    if system_wide && (!dir.join("dns_target.json").exists() || args.iter().any(|arg| arg == "--deploy")) {
+        if let Err(err) = engine.enable_default_dns() { engine.log_event("error", err); }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut guard = std::process::Command::new(exe);
+        guard.arg("--dns-guard");
+        system::hide_window(&mut guard);
+        if let Err(err) = guard.spawn() { engine.log_event("error", format!("DNS guard failed to start: {err}")); }
+    }
     engine.start();
     // The persisted autostart flag can be stale after an external task removal;
     // re-query the actual scheduled tasks before showing the dashboard.
-    if let Err(err) = engine.refresh_autostart_state() {
-        engine.log_event("warning", format!("could not refresh autostart state: {err}"));
+    if portmaster_core::startup::supported() {
+        match engine.refresh_autostart_state() {
+            Ok(true) if system_wide => {
+                if let Err(err) = portmaster_core::startup::configure_continuous_tasks() {
+                    engine.log_event("warning", err);
+                }
+            }
+            Err(err) => engine.log_event("warning", err),
+            Ok(_) => {}
+        }
     }
 
     let mut context = tauri::generate_context!();
@@ -229,6 +256,16 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
+            let handle = app.handle().clone();
+            thread::spawn(move || loop {
+                if std::fs::remove_file(dir.join("open-dashboard")).is_ok() {
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+                thread::sleep(Duration::from_secs(1));
+            });
             let open_item = MenuItem::with_id(app, "open", "Open dashboard", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Portmaster-Local", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
@@ -316,77 +353,23 @@ pub fn run() {
         .run(|app_handle, event| match event {
             RunEvent::Ready => {
                 let args: Vec<String> = std::env::args().collect();
-                let system_wide = args.iter().any(|arg| arg == "--system-wide");
                 let deploy = args.iter().any(|arg| arg == "--deploy");
-                if !system_wide && !deploy {
-                    return;
-                }
+                if !deploy { return; }
                 let engine = Arc::clone(&app_handle.state::<AppState>().engine);
                 let exe = std::env::current_exe()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
                 thread::spawn(move || {
-                    for _ in 0..50 {
-                        if engine.snapshot().dns_udp_port == 53 {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    // Do not point the OS at a resolver whose upstream path is
-                    // broken. This gate is what prevents the deployment from
-                    // taking the machine's internet offline again.
-                    if engine.snapshot().dns_udp_port != 53 {
-                        engine.log_event(
-                            "error",
-                            "system DNS was not applied because the app does not own UDP 53",
-                        );
-                        return;
-                    }
-                    match engine.probe_upstream() {
-                        Ok(detail) => engine.log_event(
-                            "info",
-                            format!("upstream self-test passed: {detail}"),
-                        ),
-                        Err(err) => {
-                            engine.log_event(
-                                "error",
-                                format!(
-                                    "system DNS was not applied; upstream self-test failed: {err}"
-                                ),
-                            );
-                            return;
+                    if engine.snapshot().doh_policy_state.is_none() {
+                        if let Err(err) = engine.disable_browser_doh() {
+                            engine.log_event("error", err);
                         }
                     }
-                    match engine.apply_system_dns_auto() {
-                        Ok(config) => engine.log_event(
-                            "info",
-                            format!(
-                                "system-wide DNS active on interface {}; prior servers recorded",
-                                config.interface
-                            ),
-                        ),
+                    // Refresh existing tasks so older installations pick up the
+                    // new execution-time and battery settings.
+                    match engine.install_autostart(&exe) {
+                        Ok(()) => engine.log_event("info", "Installed continuous login and DNS guard tasks"),
                         Err(err) => engine.log_event("error", err),
-                    }
-                    if deploy {
-                        if engine.snapshot().doh_policy_state.is_none() {
-                            match engine.disable_browser_doh() {
-                                Ok(_) => engine.log_event(
-                                    "info",
-                                    "browser DoH disabled for Brave, Chrome, and Edge",
-                                ),
-                                Err(err) => engine.log_event("error", err),
-                            }
-                        }
-                        // Deploy is explicitly a one-time setup step; always
-                        // (re)create the tasks with /F instead of trusting a stale
-                        // persisted flag from a previous install.
-                        match engine.install_autostart(&exe) {
-                            Ok(()) => engine.log_event(
-                                "info",
-                                "login autostart installed once; tasks run elevated with --system-wide and --dns-guard at login",
-                            ),
-                            Err(err) => engine.log_event("error", err),
-                        }
                     }
                 });
             }
@@ -398,7 +381,7 @@ pub fn run() {
                 if let Err(err) = engine.restore_recorded_system_dns() {
                     engine.log_event("error", format!("could not restore system DNS on exit: {err}"));
                 }
-                if let Err(err) = engine.restore_browser_doh() {
+                if let Err(err) = engine.restore_browser_doh_on_exit() {
                     if !err.contains("no recorded") {
                         engine.log_event(
                             "error",

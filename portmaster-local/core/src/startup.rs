@@ -89,6 +89,30 @@ fn install_task(exe: &str, task_name: &str, flags: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Upgrade the scheduler defaults on existing installs without recreating a
+/// running task or changing its principal, triggers, or launch arguments.
+pub fn configure_continuous_tasks() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; foreach ($name in '{TASK_NAME}','{GUARD_TASK_NAME}') {{ \
+             $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue; \
+             if (!$task) {{ continue }}; $s = $task.Settings; \
+             if ($s.ExecutionTimeLimit -ne 'PT0S' -or $s.DisallowStartIfOnBatteries -or $s.StopIfGoingOnBatteries) {{ \
+             $s.ExecutionTimeLimit='PT0S'; $s.DisallowStartIfOnBatteries=$false; $s.StopIfGoingOnBatteries=$false; \
+             Set-ScheduledTask -TaskName $name -Settings $s | Out-Null }} }}"
+        );
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        crate::system::hide_window(&mut cmd);
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("could not update DNS task settings: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    Ok(())
+}
+
 fn remove_task(task_name: &str) -> Result<(), String> {
     let args = ["/Delete".to_string(), "/TN".to_string(), task_name.to_string(), "/F".to_string()];
     match run_schtasks(&args) {
@@ -137,6 +161,7 @@ fn end_task(task_name: &str) -> Result<(), String> {
 pub fn install(exe: &str) -> Result<(), String> {
     install_task(exe, TASK_NAME, "--system-wide")?;
     install_task(exe, GUARD_TASK_NAME, "--dns-guard")?;
+    configure_continuous_tasks()?;
     run_task(GUARD_TASK_NAME)?;
     Ok(())
 }

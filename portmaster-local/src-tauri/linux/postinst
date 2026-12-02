@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# Let the unprivileged desktop resolver bind DNS port 53.
+if [ "$1" = configure ]; then
+    setcap cap_net_bind_service=ep /usr/bin/portmaster-local
+fi

@@ -81,8 +81,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn test_dir() -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("store-atomic-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

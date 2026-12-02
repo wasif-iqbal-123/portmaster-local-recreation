@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod config;
+mod dns_backups;
 pub mod engine;
 pub mod filter;
 pub mod firewall;
@@ -16,3 +17,8 @@ pub use config::{Action, FilterSource, FiltersConfig, ListFormat, Scope, Setting
 pub use engine::{Engine, FirewallConfig, LogEntry, Snapshot, Stats};
 pub use firewall::FirewallRule;
 pub use rules::{AppRule, Decision, Rules};
+
+#[cfg(test)]
+fn test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("portmaster-test-{}", std::process::id()))
+}

@@ -1,5 +1,22 @@
 {
   "bundle": {
-    "targets": ["deb", "appimage"]
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libcap2-bin",
+          "iproute2",
+          "libssl3t64 | libssl3",
+          "libc6 (>= 2.39)"
+        ],
+        "recommends": [
+          "systemd-resolved"
+        ],
+        "postInstallScript": "linux/postinst"
+      }
+    }
   }
 }

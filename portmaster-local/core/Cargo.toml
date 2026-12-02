@@ -1,6 +1,6 @@
 [package]
 name = "portmaster-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Local DNS filtering and packet-blocking core for Portmaster-Local"
 
@@ -8,6 +8,10 @@ description = "Local DNS filtering and packet-blocking core for Portmaster-Local
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+[target.'cfg(target_os = "android")'.dependencies]
+ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 ureq = { version = "3.5.1", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(windows)'.dependencies]

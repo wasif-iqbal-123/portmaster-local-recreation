@@ -308,7 +308,7 @@ function renderSettings() {
   ["dns-report", "dns-apply", "dns-reset", "dns-auto"].forEach((id) => {
     $(id).disabled = !dnsSupported;
   });
-  $("dns-reset").disabled = !dnsSupported || !snapshot.system_dns_state;
+  $("dns-reset").disabled = !dnsSupported || !(snapshot.system_dns_state || snapshot.system_dns_requested);
   $("dns-interface").disabled = !dnsSupported;
   $("dns-interface").placeholder =
     snapshot.platform === "windows"
@@ -321,7 +321,7 @@ function renderSettings() {
   const savedDns = snapshot.system_dns_state;
   $("dns-saved").textContent = savedDns
     ? `Recorded prior DNS for interface ${savedDns.interface}: IPv4 ${savedDns.ipv4.join(", ") || "none"}; IPv6 ${savedDns.ipv6.join(", ") || "none"}. Reset restores these.`
-    : "No prior DNS configuration recorded yet.";
+    : snapshot.system_dns_requested ? "Using network DNS while the filter retries." : "System DNS filtering is off.";
   if (snapshot.system_dns_error) {
     $("dns-saved").textContent += ` Last error: ${snapshot.system_dns_error}`;
   }

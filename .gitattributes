@@ -1,0 +1,5 @@
+*.sh text eol=lf
+**/linux/postinst text eol=lf
+*.apk binary
+*.deb binary
+*.exe binary

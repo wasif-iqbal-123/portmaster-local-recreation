@@ -132,6 +132,10 @@ pub fn capture() -> Result<DohPolicy, String> {
 
 /// Record the prior policy values, then disable Chromium DoH for Brave, Chrome,
 /// and Edge. The returned state is persisted so the change can be reverted.
+pub fn apply_disabled() -> Result<(), String> {
+    run_powershell(&disable_command()).map(|_| ())
+}
+
 pub fn disable() -> Result<DohPolicy, String> {
     let prior = capture()?;
     run_powershell(&disable_command())?;

@@ -25,7 +25,10 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+mod dns_control;
+mod listeners;
+use dns_control::DnsTarget;
 use std::thread;
 use std::time::Duration;
 
@@ -82,6 +85,7 @@ pub struct Snapshot {
     pub dns_udp_port: u16,
     pub dns_tcp_port: u16,
     pub dns_running: bool,
+    pub system_dns_requested: bool,
     pub dns_error: Option<String>,
     pub port_conflicts: Vec<PortConflict>,
     pub update_running: bool,
@@ -127,7 +131,14 @@ pub struct Engine {
     started: AtomicBool,
     updating: AtomicBool,
     next_update_allowed: AtomicU64,
-    system_wide: AtomicBool,
+    dns_target: Mutex<Option<DnsTarget>>,
+    stopping: AtomicBool,
+    dns_requested: AtomicBool,
+    browser_change: Mutex<()>,
+    heartbeat_write: Mutex<()>,
+    rebuild_lock: Mutex<()>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    mobile_servers: RwLock<Vec<IpAddr>>,
 }
 
 impl Engine {
@@ -157,6 +168,7 @@ impl Engine {
             }
             merged
         };
+        let target: Option<DnsTarget> = load_json(&dir.join("dns_target.json"));
         let engine = Arc::new(Engine {
             data_dir: dir,
             state: RwLock::new(State {
@@ -185,32 +197,43 @@ impl Engine {
             started: AtomicBool::new(false),
             updating: AtomicBool::new(false),
             next_update_allowed: AtomicU64::new(0),
-            system_wide: AtomicBool::new(false),
+            dns_requested: AtomicBool::new(target.is_some()),
+            dns_target: Mutex::new(target),
+            stopping: AtomicBool::new(false),
+            in_flight: Default::default(),
+            browser_change: Mutex::new(()),
+            heartbeat_write: Mutex::new(()),
+            rebuild_lock: Mutex::new(()),
+            mobile_servers: Default::default(),
         });
         engine.rebuild_index();
         engine.log("info", "Portmaster-Local core loaded");
-        engine.write_heartbeat();
         engine
-    }
-
-    pub fn set_system_wide(&self, value: bool) {
-        self.system_wide.store(value, Ordering::SeqCst);
     }
 
     pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.write_heartbeat();
         self.spawn_monitor();
         self.spawn_dns();
         self.spawn_updater();
         self.spawn_heartbeat();
         self.spawn_dns_supervisor();
+        if browser::supported() && load_json::<bool>(&self.data_dir.join("browser_doh_requested.json")) {
+            let engine = Arc::clone(self);
+            thread::spawn(move || {
+                if let Err(err) = engine.disable_browser_doh() { engine.log("warning", err); }
+            });
+        }
     }
 
     /// Keep a liveness marker for the crash-safe DNS guard. The guard restores
     /// the recorded system DNS as soon as this process is no longer alive.
     pub fn write_heartbeat(&self) {
+        let _writer = self.heartbeat_write.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::Acquire) { return; }
         let dns_running = self
             .state
             .read()
@@ -225,6 +248,7 @@ impl Engine {
     }
 
     pub fn remove_heartbeat(&self) {
+        let _writer = self.heartbeat_write.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fs::remove_file(self.heartbeat_path());
     }
 
@@ -237,125 +261,11 @@ impl Engine {
         thread::Builder::new()
             .name("heartbeat".to_string())
             .spawn(move || loop {
+                if engine.stopping.load(Ordering::Acquire) { break; }
                 engine.write_heartbeat();
                 thread::sleep(Duration::from_secs(5));
             })
             .ok();
-    }
-
-    /// Supervise system DNS while the app runs. Windows/DHCP can reset DNS
-    /// after a reconnect, and an unhealthy upstream must not leave the machine
-    /// stuck on a dead resolver. Re-apply only after an upstream self-test; on
-    /// upstream failure restore the recorded pre-deployment servers.
-    fn spawn_dns_supervisor(self: &Arc<Self>) {
-        let engine = Arc::clone(self);
-        thread::Builder::new()
-            .name("dns-supervisor".to_string())
-            .spawn(move || {
-                thread::sleep(Duration::from_secs(10));
-                let mut last_restore = 0u64;
-                loop {
-                    if engine.system_wide.load(Ordering::SeqCst) {
-                        engine.supervise_system_dns(&mut last_restore);
-                    }
-                    thread::sleep(Duration::from_secs(20));
-                }
-            })
-            .ok();
-    }
-
-    fn supervise_system_dns(&self, last_restore: &mut u64) {
-        let (dns_running, dns_port, has_state) = {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (
-                state.dns_running,
-                state.dns_udp_port,
-                state.system_dns_state.is_some(),
-            )
-        };
-
-        if !dns_running || dns_port != 53 {
-            if has_state {
-                if let Err(err) = self.restore_recorded_system_dns() {
-                    self.log("error", format!("DNS listener lost; restore failed: {err}"));
-                } else {
-                    self.log(
-                        "warning",
-                        "DNS listener is unavailable; restored pre-deployment DNS to keep internet working",
-                    );
-                }
-            }
-            return;
-        }
-
-        let interface = match system::active_interface() {
-            Ok(interface) => interface,
-            Err(err) => {
-                self.log("warning", format!("DNS supervisor could not detect interface: {err}"));
-                return;
-            }
-        };
-        let current = match system::capture_system_dns(&interface) {
-            Ok(config) => config,
-            Err(err) => {
-                self.log("warning", format!("DNS supervisor could not read system DNS: {err}"));
-                return;
-            }
-        };
-
-        if system::points_to_local(&current) {
-            match self.probe_upstream() {
-                Ok(_) => {
-                    *last_restore = 0;
-                }
-                Err(err) => {
-                    let now = now_unix();
-                    if *last_restore == 0 || now.saturating_sub(*last_restore) >= 60 {
-                        match self.restore_recorded_system_dns() {
-                            Ok(()) => {
-                                *last_restore = now;
-                                self.log(
-                                    "warning",
-                                    format!(
-                                        "upstream unhealthy ({err}); restored pre-deployment DNS so internet is not left broken"
-                                    ),
-                                );
-                            }
-                            Err(restore_err) => {
-                                self.log(
-                                    "error",
-                                    format!("upstream unhealthy and DNS restore failed: {restore_err}"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // Windows/DHCP reset DNS away from this app. Re-apply only after the
-        // upstream path proves healthy, otherwise leave normal internet alone.
-        let now = now_unix();
-        if now.saturating_sub(*last_restore) < 60 {
-            return;
-        }
-        match self.probe_upstream() {
-            Ok(_) => match self.apply_system_dns_auto() {
-                Ok(config) => self.log(
-                    "info",
-                    format!(
-                        "system DNS re-applied on interface {}; filtering restored",
-                        config.interface
-                    ),
-                ),
-                Err(err) => self.log("warning", format!("could not re-apply system DNS: {err}")),
-            },
-            Err(err) => self.log(
-                "warning",
-                format!("system DNS is not applied and upstream is unhealthy: {err}"),
-            ),
-        }
     }
 
     fn spawn_monitor(self: &Arc<Self>) {
@@ -373,119 +283,12 @@ impl Engine {
             .ok();
     }
 
-    fn spawn_dns(self: &Arc<Self>) {
-        let engine = Arc::clone(self);
-        thread::Builder::new()
-            .name("dns-bind".to_string())
-            .spawn(move || {
-                let settings = engine.state.read().unwrap_or_else(|e| e.into_inner()).settings.clone();
-                let ip: IpAddr = match settings.bind_addr.parse() {
-                    Ok(ip) => ip,
-                    Err(_) => {
-                        engine.log("error", "invalid bind address");
-                        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-                        state.dns_error = Some("invalid bind address".to_string());
-                        return;
-                    }
-                };
-                let ports = candidate_ports(&settings);
-                let (udp, listener, conflicts) = bind_listeners(ip, &ports);
-
-                let udp_port = udp
-                    .as_ref()
-                    .and_then(|socket| socket.local_addr().ok())
-                    .map(|addr| addr.port())
-                    .unwrap_or(0);
-                let tcp_port = listener
-                    .as_ref()
-                    .and_then(|listener| listener.local_addr().ok())
-                    .map(|addr| addr.port())
-                    .unwrap_or(0);
-                let dns_error = if udp.is_none() && listener.is_none() {
-                    let attempts = ports
-                        .iter()
-                        .map(|port| port.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Some(format!(
-                        "could not bind DNS server {ip} on configured port(s) {attempts}: {}",
-                        conflicts
-                            .iter()
-                            .map(|conflict| format!("{}:{} {}", conflict.protocol, conflict.port, conflict.reason))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ))
-                } else {
-                    None
-                };
-
-                {
-                    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-                    state.dns_udp_port = udp_port;
-                    state.dns_tcp_port = tcp_port;
-                    state.dns_running = udp_port != 0 || tcp_port != 0;
-                    state.dns_error = dns_error.clone();
-                    state.port_conflicts = conflicts.clone();
-                }
-
-                for conflict in &conflicts {
-                    engine.log(
-                        "warning",
-                        format!(
-                            "DNS {} port {} unavailable: {}",
-                            conflict.protocol.to_uppercase(),
-                            conflict.port,
-                            conflict.reason
-                        ),
-                    );
-                }
-
-                if let Some(error) = dns_error {
-                    engine.log("error", &error);
-                    return;
-                }
-
-                let listener_text = if udp_port == tcp_port {
-                    format!("{ip}:{udp_port}")
-                } else {
-                    format!("UDP {ip}:{udp_port}, TCP {ip}:{tcp_port}")
-                };
-                engine.log("info", format!("DNS server listening on {listener_text}"));
-
-                if let Some(udp) = udp {
-                    let engine_udp = Arc::clone(&engine);
-                    let socket = Arc::new(udp);
-                    thread::Builder::new()
-                        .name("dns-udp".to_string())
-                        .spawn(move || run_udp(engine_udp, socket))
-                        .ok();
-                }
-                if let Some(listener) = listener {
-                    let engine_tcp = Arc::clone(&engine);
-                    thread::Builder::new()
-                        .name("dns-tcp".to_string())
-                        .spawn(move || run_tcp(engine_tcp, listener))
-                        .ok();
-                }
-            })
-            .ok();
-    }
-
     fn spawn_updater(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         thread::Builder::new()
             .name("list-updater".to_string())
             .spawn(move || {
                 thread::sleep(Duration::from_secs(15));
-                // First run: fetch the complete inventory, including opt-in
-                // categories, so every category can be enabled without waiting.
-                if engine.missing_list_files() > 0 {
-                    if let Err(err) = engine.download_all_filters() {
-                        if !err.contains("already running") {
-                            engine.log("error", err);
-                        }
-                    }
-                }
                 loop {
                     if engine.update_due() {
                         if let Err(err) = engine.update_filters(false) {
@@ -518,6 +321,7 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let system_dns_requested = self.dns_requested.load(Ordering::Acquire);
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         Snapshot {
             settings: state.settings.clone(),
@@ -536,6 +340,7 @@ impl Engine {
             dns_udp_port: state.dns_udp_port,
             dns_tcp_port: state.dns_tcp_port,
             dns_running: state.dns_running,
+            system_dns_requested,
             dns_error: state.dns_error.clone(),
             port_conflicts: state.port_conflicts.clone(),
             update_running: state.update_running,
@@ -553,13 +358,15 @@ impl Engine {
     }
 
     fn rebuild_index(&self) {
+        let _build = self.rebuild_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (sources, rules) = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             (state.sources.clone(), state.rules.clone())
         };
-        let mut updated_sources = sources.clone();
+        let mut updated_sources = sources;
         let mut lists = Vec::new();
         for source in &mut updated_sources {
+            if !source.enabled { continue; }
             let path = self.list_path(&source.id);
             let text = fs::read_to_string(&path).unwrap_or_default();
             let parsed = parse_list(&text, source.format);
@@ -568,7 +375,11 @@ impl Engine {
         }
         let index = build_index(&lists, &rules);
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.sources = updated_sources;
+        for updated in updated_sources {
+            if let Some(source) = state.sources.iter_mut().find(|s| s.id == updated.id) {
+                source.count = updated.count;
+            }
+        }
         state.index = index;
     }
 
@@ -597,16 +408,6 @@ impl Engine {
     fn save_firewall(&self) {
         let rules = self.state.read().unwrap_or_else(|e| e.into_inner()).firewall_rules.clone();
         let _ = save_json(&self.data_dir.join("firewall.json"), &FirewallConfig { rules });
-    }
-
-    fn save_system_dns(&self) {
-        let config = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_dns_state
-            .clone();
-        let _ = save_json(&self.data_dir.join("system_dns.json"), &config);
     }
 
     fn save_doh_policy(&self) {
@@ -845,7 +646,12 @@ impl Engine {
             }
             match self.download_source(source) {
                 Ok(body) => match self.store_source(source, &body) {
-                    Ok(()) => success += 1,
+                    Ok(()) => {
+                        success += 1;
+                        if success == 1 && source.enabled && self.state.read().unwrap_or_else(|e| e.into_inner()).index.block.is_empty() {
+                            self.rebuild_index();
+                        }
+                    },
                     Err(err) => {
                         source.error = Some(err.clone());
                         failed += 1;
@@ -865,7 +671,15 @@ impl Engine {
         }
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.sources = sources_now;
+            // A download can outlast dashboard edits. Merge only fetch metadata.
+            for updated in sources_now {
+                if let Some(source) = state.sources.iter_mut().find(|s| s.id == updated.id && s.url == updated.url) {
+                    source.count = updated.count;
+                    source.last_update_unix = updated.last_update_unix;
+                    source.last_updated = updated.last_updated;
+                    source.error = updated.error;
+                }
+            }
             state.update_current = String::new();
             state.update_completed = state.update_total;
         }
@@ -1084,122 +898,18 @@ impl Engine {
         }
     }
 
-    pub fn apply_system_dns(&self, interface: &str, port: u16) -> Result<system::DnsConfig, String> {
-        let (dns_running, dns_udp_port) = {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (state.dns_running, state.dns_udp_port)
-        };
-        if !dns_running || dns_udp_port != 53 {
-            let message = "system-wide DNS requires this app to own UDP 53; restart with an elevated listener on port 53 first".to_string();
-            {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                state.system_dns_error = Some(message.clone());
-            }
-            return Err(message);
-        }
-        let prior = match system::apply_system_dns(interface, port) {
-            Ok(prior) => prior,
-            Err(err) => {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                state.system_dns_error = Some(err.clone());
-                return Err(err);
-            }
-        };
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.system_dns_state = Some(prior.clone());
-            state.system_dns_error = None;
-        }
-        self.save_system_dns();
-        self.log(
-            "info",
-            format!("system DNS set to 127.0.0.1 on interface {interface}; prior servers recorded"),
-        );
-        Ok(prior)
-    }
-
-    /// Resolve the current default-route interface and point it at this resolver.
-    /// If a prior state is already recorded for that interface, keep it instead
-    /// of recapturing 127.0.0.1 as the servers to restore.
-    pub fn apply_system_dns_auto(&self) -> Result<system::DnsConfig, String> {
-        let interface = system::active_interface()?;
-        let existing = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_dns_state
-            .clone();
-        if let Some(config) = existing {
-            if config.interface.eq_ignore_ascii_case(&interface) {
-                if let Err(err) = system::point_system_dns(&interface) {
-                    let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                    state.system_dns_error = Some(err.clone());
-                    return Err(err);
-                }
-                self.log(
-                    "info",
-                    format!("system DNS reapplied on interface {interface}; prior servers retained"),
-                );
-                return Ok(config);
-            }
-        }
-        self.apply_system_dns(&interface, 53)
-    }
-
-    pub fn reset_system_dns(&self, interface: &str) -> Result<(), String> {
-        let saved = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_dns_state
-            .clone();
-        match saved {
-            Some(config) => {
-                if !config.interface.eq_ignore_ascii_case(interface.trim()) {
-                    return Err(format!(
-                        "recorded DNS state belongs to interface {}; pass that interface to restore it",
-                        config.interface
-                    ));
-                }
-                system::restore_system_dns(&config)?;
-            }
-            None => {
-                return Err("no recorded DNS state; set system DNS first".to_string());
-            }
-        }
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.system_dns_state = None;
-            state.system_dns_error = None;
-        }
-        self.save_system_dns();
-        self.log("info", format!("system DNS restored on interface {interface}"));
-        Ok(())
-    }
-
-    /// Restore any recorded DNS state. Used when the app exits so a stopped
-    /// resolver does not leave the machine pointing at a dead 127.0.0.1.
-    pub fn restore_recorded_system_dns(&self) -> Result<(), String> {
-        let interface = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_dns_state
-            .as_ref()
-            .map(|config| config.interface.clone());
-        match interface {
-            Some(interface) => self.reset_system_dns(&interface),
-            None => Ok(()),
-        }
-    }
-
     pub fn disable_browser_doh(&self) -> Result<DohPolicy, String> {
-        let prior = browser::disable()?;
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.doh_policy_state = Some(prior.clone());
-        }
-        self.save_doh_policy();
+        let _change = self.browser_change.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::Acquire) { return Err("resolver is stopping".into()); }
+        let existing = self.state.read().unwrap_or_else(|e| e.into_inner()).doh_policy_state.clone();
+        let prior = match existing {
+            Some(prior) => prior,
+            None => browser::capture()?,
+        };
+        save_json(&self.data_dir.join("doh_policy.json"), &Some(&prior))?;
+        self.state.write().unwrap_or_else(|e| e.into_inner()).doh_policy_state = Some(prior.clone());
+        save_json(&self.data_dir.join("browser_doh_requested.json"), &true)?;
+        browser::apply_disabled()?;
         self.log(
             "info",
             "Chromium browser DoH disabled for Brave, Chrome, and Edge; prior policy recorded",
@@ -1208,6 +918,17 @@ impl Engine {
     }
 
     pub fn restore_browser_doh(&self) -> Result<(), String> {
+        let _change = self.browser_change.lock().unwrap_or_else(|e| e.into_inner());
+        save_json(&self.data_dir.join("browser_doh_requested.json"), &false)?;
+        self.restore_doh_locked()
+    }
+
+    pub fn restore_browser_doh_on_exit(&self) -> Result<(), String> {
+        let _change = self.browser_change.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_doh_locked()
+    }
+
+    fn restore_doh_locked(&self) -> Result<(), String> {
         let saved = self
             .state
             .read()
@@ -1292,24 +1013,29 @@ impl Engine {
     /// which otherwise loops back into this listener.
     fn bootstrap_servers(&self) -> Vec<IpAddr> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut servers = Vec::new();
-        if let Some(config) = &state.system_dns_state {
-            for raw in config.ipv4.iter().chain(config.ipv6.iter()) {
-                if let Ok(ip) = raw.parse::<IpAddr>() {
-                    if !ip.is_loopback() && !ip.is_unspecified() && !servers.contains(&ip) {
-                        servers.push(ip);
-                    }
-                }
-            }
+        state.system_dns_state.as_ref().map(dns_control::servers)
+            .unwrap_or_else(|| self.mobile_servers.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub fn set_mobile_servers(&self, servers: Vec<IpAddr>) {
+        *self.mobile_servers.write().unwrap_or_else(|e| e.into_inner()) = servers;
+    }
+
+    pub fn start_mobile(self: &Arc<Self>) {
+        if !self.started.swap(true, Ordering::SeqCst) {
+            self.spawn_updater();
         }
-        servers
     }
 
     /// Test that upstream resolution works before the OS DNS is changed. This
     /// is the deployment gate that prevents turning the machine's internet off.
     pub fn probe_upstream(&self) -> Result<String, String> {
+        self.probe_with(&self.bootstrap_servers())
+    }
+
+    fn probe_with(&self, servers: &[IpAddr]) -> Result<String, String> {
         let query = build_query("example.com", 1, 0x706d)?;
-        let response = self.forward(&query)?;
+        let response = self.forward_with(&query, servers)?;
         let addresses = answer_ips(&response);
         if addresses.is_empty() {
             return Err("upstream resolver returned no addresses for example.com".to_string());
@@ -1321,8 +1047,11 @@ impl Engine {
     }
 
     fn forward(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        self.forward_with(query, &self.bootstrap_servers())
+    }
+
+    fn forward_with(&self, query: &[u8], servers: &[IpAddr]) -> Result<Vec<u8>, String> {
         let settings = self.state.read().unwrap_or_else(|e| e.into_inner()).settings.clone();
-        let servers = self.bootstrap_servers();
         let urls = doh_candidates(&settings);
         let mut last_error = String::new();
 
@@ -1330,14 +1059,14 @@ impl Engine {
         // that upstream first. Windows DNS clients have short timeouts, and a
         // DoH TLS handshake can exceed them when Cloudflare/Quad9 is slow.
         if !servers.is_empty() {
-            match plain_dns_forward(query, &servers, 3000) {
+            match plain_dns_forward(query, servers, 1200) {
                 Ok(response) => return Ok(response),
                 Err(err) => last_error = format!("plain upstream failed: {err}"),
             }
         }
 
         for url in &urls {
-            match doh_post_with_servers(url, query, &servers) {
+            match doh_post_with_servers(url, query, servers) {
                 Ok(mut response) => {
                     rewrite_id(&mut response, query)?;
                     return Ok(response);
@@ -1352,13 +1081,16 @@ impl Engine {
         Err(last_error)
     }
 
-    fn handle_query(&self, query: &[u8], source: Option<SocketAddr>, protocol: &str) -> Vec<u8> {
+    pub fn handle_query(&self, query: &[u8], source: Option<SocketAddr>, protocol: &str) -> Vec<u8> {
         let Some(question) = parse_question(query) else {
             return servfail_response(query);
         };
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             state.stats.queries += 1;
+        }
+        if question.name == dns_control::CANARY {
+            return blocked_response(query, question.end, 0);
         }
         let app = source.and_then(|addr| self.process_for(addr, protocol));
         let decision = {
@@ -1440,6 +1172,7 @@ fn candidate_ports(settings: &Settings) -> Vec<u16> {
 
 /// Bind UDP and TCP independently so a failure on one protocol does not
 /// discard a listener that succeeded on the other.
+#[cfg(test)]
 fn bind_listeners(
     ip: IpAddr,
     ports: &[u16],
@@ -1558,46 +1291,9 @@ fn doh_candidates(settings: &Settings) -> Vec<String> {
     urls
 }
 
-fn run_udp(engine: Arc<Engine>, socket: Arc<UdpSocket>) {
-    let mut buffer = [0u8; 8192];
-    loop {
-        let (length, source) = match socket.recv_from(&mut buffer) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if length == 0 {
-            continue;
-        }
-        let query = buffer[..length].to_vec();
-        let engine = Arc::clone(&engine);
-        let socket = Arc::clone(&socket);
-        thread::Builder::new()
-            .name("dns-query".to_string())
-            .spawn(move || {
-                let response = engine.handle_query(&query, Some(source), "udp");
-                if !response.is_empty() {
-                    let _ = socket.send_to(&response, source);
-                }
-            })
-            .ok();
-    }
-}
-
-fn run_tcp(engine: Arc<Engine>, listener: TcpListener) {
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(_) => continue,
-        };
-        let engine = Arc::clone(&engine);
-        thread::Builder::new()
-            .name("dns-tcp-query".to_string())
-            .spawn(move || handle_tcp(engine, stream))
-            .ok();
-    }
-}
-
 fn handle_tcp(engine: Arc<Engine>, mut stream: TcpStream) {
+    let timeout = Some(Duration::from_secs(5));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() { return; }
     let source = stream.peer_addr().ok();
     let mut length_bytes = [0u8; 2];
     if stream.read_exact(&mut length_bytes).is_err() {
@@ -1677,8 +1373,7 @@ mod tests {
 
     #[test]
     fn snapshot_reports_platform_capabilities() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-platform-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -1697,14 +1392,14 @@ mod tests {
 
     #[test]
     fn saved_system_dns_state_round_trips_in_the_data_directory() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-dns-state-test");
         let _ = fs::remove_dir_all(&dir);
         let config = system::DnsConfig {
             interface: "12".to_string(),
             ipv4: vec!["192.168.1.1".to_string()],
             ipv6: vec!["2001:db8::1".to_string()],
+            ..Default::default()
         };
         save_json(&dir.join("system_dns.json"), &Some(config.clone())).unwrap();
         let engine = Engine::load_from(dir.clone());
@@ -1714,8 +1409,7 @@ mod tests {
 
     #[test]
     fn reset_without_recorded_state_returns_an_error() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-dns-reset-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -1725,8 +1419,7 @@ mod tests {
 
     #[test]
     fn apply_system_dns_requires_an_owned_udp_53_listener() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-dns-apply-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -1742,8 +1435,7 @@ mod tests {
 
     #[test]
     fn saved_doh_and_autostart_state_round_trip() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-doh-autostart-test");
         let _ = fs::remove_dir_all(&dir);
         let policy = DohPolicy {
@@ -1763,8 +1455,7 @@ mod tests {
 
     #[test]
     fn snapshot_reports_zero_update_progress_before_a_run() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-update-progress-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -1834,8 +1525,7 @@ mod tests {
 
     #[test]
     fn category_toggle_updates_every_child_source() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-category-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -1883,7 +1573,7 @@ mod tests {
 
     #[test]
     fn blocked_query_is_answered_locally() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("engine-block-test");
+        let dir = crate::test_dir().join("engine-block-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
         engine.add_custom_domain(Action::Block, "ads.example.com").unwrap();
@@ -1977,8 +1667,7 @@ mod tests {
 
     #[test]
     fn store_source_persists_list_and_metadata() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-store-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -2000,8 +1689,7 @@ mod tests {
 
     #[test]
     fn failed_update_cooldown_suppresses_automatic_updates() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-cooldown-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -2107,8 +1795,7 @@ mod tests {
 
     #[test]
     fn snapshot_reports_dns_status_with_no_listeners() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-dns-status-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -2123,8 +1810,7 @@ mod tests {
 
     #[test]
     fn settings_reject_zero_fallback_port() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-settings-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -2136,8 +1822,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_validation_guards() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-settings-round-trip-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());
@@ -2171,8 +1856,7 @@ mod tests {
 
     #[test]
     fn app_rules_are_added_deduplicated_persisted_and_removed() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let dir = crate::test_dir()
             .join("engine-app-rules-test");
         let _ = fs::remove_dir_all(&dir);
         let engine = Engine::load_from(dir.clone());

@@ -3,7 +3,7 @@ use crate::config::now_iso;
 use crate::store::{load_json, save_json};
 use crate::system::{self, DnsConfig};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -76,7 +76,7 @@ fn restore_recorded_state(data_dir: &Path) -> bool {
 
     let dns: Option<DnsConfig> = load_json(&dns_state_path(data_dir));
     if let Some(config) = dns {
-        match system::restore_system_dns(&config) {
+        match system::restore_if_owned(&config) {
             Ok(()) => {
                 let _ = save_json(&dns_state_path(data_dir), &Option::<DnsConfig>::None);
                 append_log(
@@ -91,6 +91,9 @@ fn restore_recorded_state(data_dir: &Path) -> bool {
             }
             Err(err) => {
                 append_log(data_dir, &format!("could not restore system DNS: {err}"));
+                if crate::dns_backups::defer(data_dir, &config).is_ok() {
+                    let _ = save_json(&dns_state_path(data_dir), &Option::<DnsConfig>::None);
+                }
             }
         }
     }
@@ -112,35 +115,50 @@ fn restore_recorded_state(data_dir: &Path) -> bool {
     restored
 }
 
-/// Crash-safe guard process (`--dns-guard`). It is installed as an elevated
-/// logon task and runs independently of the GUI. While the main app is alive it
-/// does nothing; when the app is gone or its listener is not running it restores
-/// the exact DNS servers and browser policy recorded before deployment.
-pub fn run_guard(data_dir: PathBuf) -> ! {
-    let _ = fs::create_dir_all(&data_dir);
+/// OS releases this lock even if the holder crashes. Both the guard's restore
+/// transaction and the app's entire lifetime require the same exclusive lock.
+pub fn try_lock(dir: &Path, name: &str) -> std::io::Result<Option<File>> {
+    fs::create_dir_all(dir)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+pub const OWNER_LOCK: &str = "resolver.lock";
+
+pub fn run_guard(data_dir: PathBuf) {
+    let Ok(Some(_guard)) = try_lock(&data_dir, "guard.lock") else { return };
     append_log(&data_dir, "DNS guard started");
-
+    let mut saw_owner = false;
     loop {
-        let heartbeat: Option<Heartbeat> = load_json(&heartbeat_path(&data_dir));
-        let alive = heartbeat
-            .as_ref()
-            .map(|beat| process_alive(beat.pid))
-            .unwrap_or(false);
-
-        // Only restore when the main process is actually gone. During startup the
-        // listener may not yet be bound, and the deploy flow briefly points the OS
-        // at the resolver before the heartbeat reports dns_running=true; treating
-        // that as "unhealthy" caused a restore/deploy race.
-        if !alive {
-            if restore_recorded_state(&data_dir) {
-                append_log(
-                    &data_dir,
-                    "application is stopped; internet DNS restored to the pre-deployment state",
-                );
+        thread::sleep(Duration::from_secs(GUARD_POLL_SECS));
+        let owner = match try_lock(&data_dir, OWNER_LOCK) {
+            Ok(Some(owner)) => owner,
+            Ok(None) => { saw_owner = true; continue; }
+            Err(_) => continue,
+        };
+        let crashed = heartbeat_path(&data_dir).is_file();
+        restore_recorded_state(&data_dir);
+        let deferred = crate::dns_backups::retry(&data_dir);
+        let requested: Option<serde_json::Value> = load_json(&data_dir.join("dns_target.json"));
+        let pending: Option<DnsConfig> = load_json(&dns_state_path(&data_dir));
+        if pending.is_some() { continue; }
+        if !crashed && saw_owner && deferred.is_ok_and(|list| list.is_empty()) { return; }
+        drop(owner);
+        if crashed && requested.is_some() {
+            // Run normally so a manually selected interface is preserved.
+            if let Ok(exe) = std::env::current_exe() {
+                let mut process = std::process::Command::new(exe);
+                process.arg("--recover");
+                system::hide_window(&mut process);
+                if let Err(err) = process.spawn() {
+                    append_log(&data_dir, &format!("could not restart resolver: {err}"));
+                }
             }
             thread::sleep(Duration::from_secs(GUARD_FAILURE_RETRY_SECS));
-        } else {
-            thread::sleep(Duration::from_secs(GUARD_POLL_SECS));
         }
     }
 }

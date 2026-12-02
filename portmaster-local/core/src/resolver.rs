@@ -244,7 +244,7 @@ pub fn query_dns_server(
         .set_read_timeout(Some(Duration::from_millis(timeout_ms as u64)))
         .map_err(|err| format!("could not set bootstrap DNS timeout: {err}"))?;
     socket
-        .send_to(&query, server)
+        .connect(server).and_then(|_| socket.send(&query))
         .map_err(|err| format!("could not send DNS query to {server}: {err}"))?;
 
     let mut buffer = [0u8; 4096];
@@ -255,7 +255,9 @@ pub fn query_dns_server(
     validate_response(response, &query)?;
 
     if u16::from_be_bytes([response[2], response[3]]) & 0x0200 != 0 {
-        return query_dns_server_tcp(server, &query, timeout_ms);
+        let response = forward_tcp(server, &query, timeout_ms)?;
+        validate_response(&response, &query)?;
+        return Ok(answer_ips(&response));
     }
 
     let ips = answer_ips(response);
@@ -265,11 +267,11 @@ pub fn query_dns_server(
     Ok(ips)
 }
 
-fn query_dns_server_tcp(
+fn forward_tcp(
     server: SocketAddr,
     query: &[u8],
     timeout_ms: u32,
-) -> Result<Vec<IpAddr>, String> {
+) -> Result<Vec<u8>, String> {
     let timeout = Duration::from_millis(timeout_ms as u64);
     let mut stream = TcpStream::connect_timeout(&server, timeout)
         .map_err(|err| format!("could not connect to DNS server {server} over TCP: {err}"))?;
@@ -296,12 +298,10 @@ fn query_dns_server_tcp(
     let mut response = vec![0u8; length];
     std::io::Read::read_exact(&mut stream, &mut response)
         .map_err(|err| format!("could not read DNS TCP response: {err}"))?;
-    validate_response(&response, query)?;
-    let ips = answer_ips(&response);
-    if ips.is_empty() {
-        return Err(format!("DNS server {server} returned no addresses over TCP"));
+    if response[..2] != query[..2] || response[2] & 0x80 == 0 {
+        return Err("invalid TCP DNS response".into());
     }
-    Ok(ips)
+    Ok(response)
 }
 
 /// Resolve one host through explicit bootstrap DNS servers, bypassing the OS
@@ -449,8 +449,12 @@ fn validate_http_options(options: HttpOptions) -> Result<(), String> {
 
 fn build_agent(options: HttpOptions, servers: &[IpAddr]) -> Result<ureq::Agent, String> {
     validate_http_options(options)?;
+    #[cfg(target_os = "android")]
+    let provider = ureq::tls::TlsProvider::Rustls;
+    #[cfg(not(target_os = "android"))]
+    let provider = ureq::tls::TlsProvider::NativeTls;
     let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
+        .provider(provider)
         .build();
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(options.timeout_ms as u64)))
@@ -554,7 +558,7 @@ fn forward_to_endpoint(
         .set_read_timeout(Some(Duration::from_millis(timeout_ms as u64)))
         .map_err(|err| format!("could not set forwarding timeout: {err}"))?;
     socket
-        .send_to(query, endpoint)
+        .connect(endpoint).and_then(|_| socket.send(query))
         .map_err(|err| format!("could not send to {endpoint}: {err}"))?;
 
     let mut buffer = [0u8; 4096];
@@ -562,8 +566,14 @@ fn forward_to_endpoint(
         .recv_from(&mut buffer)
         .map_err(|err| format!("forwarding to {endpoint} failed: {err}"))?;
     let response = buffer[..length].to_vec();
-    if response.len() < 12 || response[0..2] != query[0..2] {
+    if response.len() < 12 || response[0..2] != query[0..2] || response[2] & 0x80 == 0 {
         return Err(format!("invalid response from {endpoint}"));
+    }
+    if response[2] & 2 != 0 {
+        return forward_tcp(endpoint, query, timeout_ms);
+    }
+    if matches!(response[3] & 15, 2 | 5) {
+        return Err(format!("upstream {endpoint} temporarily unavailable"));
     }
     Ok(response)
 }
