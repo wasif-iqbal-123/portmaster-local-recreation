@@ -1,52 +1,128 @@
+mod traffic;
 mod tunnel;
 
 use jni::{
-    objects::{JClass, JString},
+    objects::{JClass, JObject, JString, JValue},
     sys::{jboolean, jint, jlong, jstring},
     JNIEnv,
 };
-use portmaster_core::{Engine, FiltersConfig};
+use portmaster_core::{store::save_json, Action, Engine, FiltersConfig};
+use serde_json::json;
 use std::{
-    fs::File,
+    fs::{self, File},
+    io,
     os::fd::FromRawFd,
-    path::PathBuf,
+    path::Path,
     sync::{
-        atomic::{AtomicI64, Ordering},
-        Arc, OnceLock,
+        atomic::{AtomicI64, AtomicU8, Ordering::SeqCst},
+        Arc, Mutex, OnceLock,
     },
 };
 
 static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
+static INIT: Mutex<()> = Mutex::new(());
 static GENERATION: AtomicI64 = AtomicI64::new(0);
+static UPDATE_REQUEST: AtomicU8 = AtomicU8::new(0);
+
+const OLD_DEFAULTS: &[&str] = &["AA-AD", "17-MAL", "17-PSH", "17-UNBREAK"];
+const ADULT_LIST: &str = "OISD-NFSW";
+
+fn prepare_filters(dir: &Path) -> Result<(), String> {
+    let path = dir.join("filters.json");
+    let migrated = dir.join("adult-filter-default.json");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            if migrated.is_file() {
+                return Ok(());
+            }
+            let mut config: FiltersConfig = serde_json::from_slice(&bytes)
+                .map_err(|err| format!("Couldn't read your filter settings: {err}"))?;
+            let enabled: Vec<_> = config.sources.iter().filter(|s| s.enabled).collect();
+            // Android 0.1.1 exposed no list settings. Upgrade its factory setup
+            // once, while preserving any separately edited configuration.
+            if enabled.len() == OLD_DEFAULTS.len()
+                && enabled
+                    .iter()
+                    .all(|s| OLD_DEFAULTS.contains(&s.id.as_str()))
+            {
+                if let Some(list) = config.sources.iter_mut().find(|s| s.id == ADULT_LIST) {
+                    list.enabled = true;
+                } else {
+                    let mut list = FiltersConfig::default()
+                        .sources
+                        .into_iter()
+                        .find(|s| s.id == ADULT_LIST)
+                        .ok_or("Adult filter missing from catalog")?;
+                    list.enabled = true;
+                    config.sources.insert(0, list);
+                }
+                config.sources.sort_by_key(|source| source.id != ADULT_LIST);
+                save_json(&path, &config)?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut config = FiltersConfig::default();
+            for source in &mut config.sources {
+                source.enabled =
+                    source.id == ADULT_LIST || OLD_DEFAULTS.contains(&source.id.as_str());
+            }
+            config.sources.sort_by_key(|source| source.id != ADULT_LIST);
+            save_json(&path, &config)?;
+        }
+        Err(err) => return Err(format!("Couldn't read your filter settings: {err}")),
+    }
+    save_json(&migrated, &true)
+}
+
+fn engine() -> Result<&'static Arc<Engine>, String> {
+    ENGINE
+        .get()
+        .ok_or_else(|| "Portmaster has not finished loading".to_string())
+}
+
+fn service_updates(engine: &Arc<Engine>) {
+    let request = UPDATE_REQUEST.swap(0, SeqCst);
+    if request != 0 && engine.update_filters(request == 2).is_err() {
+        UPDATE_REQUEST.fetch_max(request, SeqCst);
+    }
+}
+
+fn java_string(env: &JNIEnv<'_>, value: impl AsRef<str>) -> jstring {
+    env.new_string(value.as_ref())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn java_error(env: &JNIEnv<'_>, result: Result<(), String>) -> jstring {
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(err) => java_string(env, err),
+    }
+}
+
+fn read_string(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<String, String> {
+    env.get_string(input)
+        .map(String::from)
+        .map_err(|err| err.to_string())
+}
 
 #[no_mangle]
 pub extern "system" fn Java_com_portmaster_local_Mobile_init(
     mut env: JNIEnv,
     _: JClass,
     directory: JString,
-) -> jboolean {
-    let Ok(dir) = env.get_string(&directory) else {
-        return 0;
-    };
-    let dir = PathBuf::from(String::from(dir));
-    let engine = ENGINE.get_or_init(|| {
-        // Use a small initial inventory on phones. Desktop and mobile share
-        // the parser, allow/block precedence, cache and scheduled updater.
-        let path = dir.join("filters.json");
-        if !path.exists() {
-            let mut config = FiltersConfig::default();
-            for source in &mut config.sources {
-                source.enabled = matches!(
-                    source.id.as_str(),
-                    "AA-AD" | "17-MAL" | "17-PSH" | "17-UNBREAK"
-                );
-            }
-            let _ = portmaster_core::store::save_json(&path, &config);
+) -> jstring {
+    let result = (|| {
+        let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+        if ENGINE.get().is_none() {
+            let name = read_string(&mut env, &directory)?;
+            let dir = Path::new(&name);
+            prepare_filters(dir)?;
+            let _ = ENGINE.set(Engine::load_from(dir.to_owned()));
         }
-        Engine::load_from(dir)
-    });
-    engine.start_mobile();
-    1
+        Ok(())
+    })();
+    java_error(&env, result)
 }
 
 #[no_mangle]
@@ -55,52 +131,210 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_healthy(
     _: JClass,
     addresses: JString,
 ) -> jboolean {
-    let Some(engine) = ENGINE.get() else { return 0 };
-    let Ok(text) = env.get_string(&addresses) else {
+    let Ok(engine) = engine() else { return 0 };
+    let Ok(text) = read_string(&mut env, &addresses) else {
         return 0;
     };
-    let ips = String::from(text)
+    let ips = text
         .split_whitespace()
-        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter_map(|address| address.parse::<std::net::IpAddr>().ok())
         .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
         .collect();
     engine.set_mobile_servers(ips);
-    engine.probe_upstream().is_ok() as jboolean
+    if engine.probe_upstream().is_err() {
+        return 0;
+    }
+    engine.start_mobile();
+    service_updates(engine);
+    engine.update_filters_if_due();
+    1
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_portmaster_local_Mobile_epoch(_: JNIEnv, _: JClass) -> jlong {
-    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    GENERATION.fetch_add(1, SeqCst).wrapping_add(1)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_portmaster_local_Mobile_serve(
-    _: JNIEnv,
+    mut env: JNIEnv,
     _: JClass,
     fd: jint,
     epoch: jlong,
-) {
+    service: JObject,
+) -> jboolean {
+    // The Java worker detaches this duplicate TUN descriptor and transfers
+    // ownership here. The original stays with VpnService.
     let file = unsafe { File::from_raw_fd(fd) };
-    if let Some(engine) = ENGINE.get() {
-        let _ = tunnel::serve(file, engine.clone(), || {
-            GENERATION.load(Ordering::SeqCst) == epoch
-        });
+    let Ok(engine) = engine() else { return 0 };
+    let result = tunnel::serve(
+        file,
+        engine.clone(),
+        || GENERATION.load(SeqCst) == epoch,
+        || {
+            let _ = env.call_method(&service, "onTunnelReady", "(J)V", &[JValue::Long(epoch)]);
+        },
+    );
+    if let Err(err) = &result {
+        engine.log_event("error", format!("Android VPN transport: {err}"));
     }
+    result.is_ok() as jboolean
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_portmaster_local_Mobile_counts(env: JNIEnv, _: JClass) -> jstring {
-    let status = ENGINE
-        .get()
-        .map(|e| {
-            let s = e.snapshot();
-            format!(
-                "{} filter domains / {} blocked queries",
-                s.domain_count, s.stats.blocked
-            )
-        })
-        .unwrap_or_default();
-    env.new_string(status)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+pub extern "system" fn Java_com_portmaster_local_Mobile_state(env: JNIEnv, _: JClass) -> jstring {
+    let Ok(engine) = engine() else {
+        return java_string(&env, "{}");
+    };
+    service_updates(engine);
+    let snapshot = engine.snapshot();
+    let state = json!({
+        "sources": snapshot.sources,
+        "custom_blocks": snapshot.rules.custom_block,
+        "domains": snapshot.domain_count,
+        "blocked": snapshot.stats.blocked,
+        "updating": snapshot.update_running,
+        "update_current": snapshot.update_current,
+    });
+    java_string(&env, state.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_connections(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let rows = serde_json::to_string(&traffic::snapshot()).unwrap_or_else(|_| "[]".to_string());
+    java_string(&env, rows)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_requestUpdate(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let result = engine().map(|engine| {
+        UPDATE_REQUEST.store(2, SeqCst);
+        service_updates(engine);
+    });
+    java_error(&env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_setFilter(
+    mut env: JNIEnv,
+    _: JClass,
+    id: JString,
+    category: jboolean,
+    enabled: jboolean,
+) -> jstring {
+    let result = (|| {
+        let engine = engine()?;
+        let id = read_string(&mut env, &id)?;
+        if category != 0 {
+            engine.set_category_enabled(&id, enabled != 0)?;
+        } else {
+            engine.set_source_enabled(&id, enabled != 0)?;
+        }
+        if enabled != 0 {
+            UPDATE_REQUEST.fetch_max(1, SeqCst);
+            service_updates(engine);
+        }
+        Ok(())
+    })();
+    java_error(&env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_setDomainBlocked(
+    mut env: JNIEnv,
+    _: JClass,
+    domain: JString,
+    blocked: jboolean,
+) -> jstring {
+    let result = (|| {
+        let engine = engine()?;
+        let domain = read_string(&mut env, &domain)?;
+        if blocked != 0 {
+            engine.add_custom_domain(Action::Block, &domain)
+        } else {
+            engine.remove_custom_domain(Action::Block, &domain)
+        }
+    })();
+    java_error(&env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_updateLists(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let result = engine().map(|engine| {
+        UPDATE_REQUEST.store(2, SeqCst);
+        service_updates(engine);
+    });
+    java_error(&env, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portmaster_core::{resolver::build_query, store::load_json};
+
+    #[test]
+    fn upgrades_original_mobile_defaults_and_respects_later_choices() {
+        let dir = std::env::temp_dir().join(format!(
+            "portmaster-mobile-filter-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("filters.json");
+        let mut initial = FiltersConfig::default();
+        for source in &mut initial.sources {
+            source.enabled = OLD_DEFAULTS.contains(&source.id.as_str());
+        }
+        save_json(&path, &initial).unwrap();
+        prepare_filters(&dir).unwrap();
+        let mut upgraded: FiltersConfig = load_json(&path);
+        let adult = upgraded
+            .sources
+            .iter_mut()
+            .find(|s| s.id == ADULT_LIST)
+            .unwrap();
+        assert!(adult.enabled);
+        adult.enabled = false;
+        save_json(&path, &upgraded).unwrap();
+        prepare_filters(&dir).unwrap();
+        let after: FiltersConfig = load_json(&path);
+        assert!(
+            !after
+                .sources
+                .iter()
+                .find(|s| s.id == ADULT_LIST)
+                .unwrap()
+                .enabled
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_block_precedes_allowlisted_parent_on_mobile() {
+        let dir = std::env::temp_dir().join(format!(
+            "portmaster-mobile-manual-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Engine::load_from(dir.clone());
+        engine
+            .add_custom_domain(Action::Allow, "example.org")
+            .unwrap();
+        engine
+            .add_custom_domain(Action::Block, "sub.example.org")
+            .unwrap();
+        let query = build_query("www.sub.example.org", 1, 0x9944).unwrap();
+        let (reply, blocked) = engine.handle_mobile_query(&query);
+        assert!(blocked);
+        assert_eq!(reply[3] & 15, 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

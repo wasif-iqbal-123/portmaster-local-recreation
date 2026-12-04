@@ -16,7 +16,7 @@ filter list engine, records connection events, and optionally configures the OS
 
 | Capability | Windows | Linux desktop | Android |
 |---|---|---|---|
-| DNS filtering | Local UDP/TCP resolver | Local UDP/TCP resolver | DNS-only VPN with UDP/TCP support |
+| DNS filtering | Local UDP/TCP resolver | Local UDP/TCP resolver | Local VPN with UDP/TCP DNS |
 | Automatic lists | Rust engine and native TLS | Rust engine and native TLS | Rust engine and rustls |
 | System-wide DNS | Windows DnsClient | systemd-resolved | Android VPN consent |
 | Per-app firewall | Windows Firewall | DNS filtering only | DNS filtering only |
@@ -25,7 +25,9 @@ The Windows and Linux dashboard closes to the tray. **Quit Portmaster-Local** re
 
 On Windows, **Install at login** installs the elevated resolver and guard tasks. For the original one-time setup, quit the running app and run the installed executable with `--deploy` from an elevated terminal. This also sets Chromium DNS-over-HTTPS policy. A `--system-wide` login starts the app in the tray. Older scheduled tasks receive updated battery and execution-time settings on an elevated system-wide launch.
 
-The Android app uses a native Android control screen and foreground service. It routes a single virtual DNS address to the Rust engine and uses a small default set of ads, malware, phishing and allow lists. Network changes trigger a new upstream check. The dashboard displays loaded domains and blocked queries. Android Private DNS and app-specific encrypted DNS can affect which queries reach the VPN.
+The Android app uses a foreground VPN service. It routes IPv4 and IPv6 TCP and UDP flows through the Rust stack and relays them directly to their destinations. UDP and TCP queries on port 53 use the local filter. The dashboard shows connection endpoints, outgoing bytes, incoming replies, list status, and custom domain blocks. Fresh installs and standard upgrades from 0.1.1 enable a small adult filter alongside ads, malware, phishing, and allow lists.
+
+Portmaster and Karma Firewall share Android's single VPN slot. Network changes trigger an upstream DNS check. A custom Android Private DNS provider pauses the tunnel, and app-specific encrypted DNS can bypass domain filtering. The connection log covers TCP and UDP inside the VPN, including replies. Unsolicited traffic on a physical network interface is outside that log.
 
 ## Building on Windows
 

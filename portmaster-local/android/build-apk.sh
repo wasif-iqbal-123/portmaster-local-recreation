@@ -30,11 +30,12 @@ done
 javac --release 8 -classpath "$ANDROID_PLATFORM/android.jar" -d "$stage/classes" src/com/portmaster/local/*.java
 jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$ANDROID_BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_PLATFORM/android.jar" --output "$stage/dex" "$stage/classes.jar"
-"$ANDROID_BUILD_TOOLS/aapt2" link -I "$ANDROID_PLATFORM/android.jar" --manifest AndroidManifest.xml -o "$stage/raw.apk"
+"$ANDROID_BUILD_TOOLS/aapt2" link -I "$ANDROID_PLATFORM/android.jar" \
+    --manifest AndroidManifest.xml -A assets -o "$stage/raw.apk"
 cp "$stage/dex/classes.dex" "$stage/"
 (cd "$stage" && zip -q -r raw.apk classes.dex lib)
 "$ANDROID_BUILD_TOOLS/zipalign" -f -P 16 4 "$stage/raw.apk" "$stage/aligned.apk"
-file="$out/Portmaster-Local_0.1.1_android.apk"
+file="$out/Portmaster-Local_0.1.2_android.apk"
 "$ANDROID_BUILD_TOOLS/apksigner" sign --v4-signing-enabled false --ks "$APK_KEYSTORE" --ks-key-alias "$APK_KEY_ALIAS" \
     --ks-pass "file:$APK_STORE_PASS_FILE" --out "$file" "$stage/aligned.apk"
 "$ANDROID_BUILD_TOOLS/apksigner" verify --verbose "$file"

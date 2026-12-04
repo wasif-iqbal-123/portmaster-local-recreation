@@ -551,6 +551,12 @@ impl Engine {
         self.start_update(force, false)
     }
 
+    pub fn update_filters_if_due(self: &Arc<Self>) {
+        if self.update_due() {
+            let _ = self.update_filters(false);
+        }
+    }
+
     pub fn download_all_filters(self: &Arc<Self>) -> Result<(), String> {
         self.start_update(true, true)
     }
@@ -1082,19 +1088,45 @@ impl Engine {
     }
 
     pub fn handle_query(&self, query: &[u8], source: Option<SocketAddr>, protocol: &str) -> Vec<u8> {
+        self.resolve_query(query, source, protocol, false).0
+    }
+
+    /// Returns the response and whether Portmaster blocked the query.
+    pub fn handle_mobile_query(&self, query: &[u8]) -> (Vec<u8>, bool) {
+        self.resolve_query(query, None, "vpn", true)
+    }
+
+    fn resolve_query(
+        &self,
+        query: &[u8],
+        source: Option<SocketAddr>,
+        protocol: &str,
+        honor_manual_block: bool,
+    ) -> (Vec<u8>, bool) {
         let Some(question) = parse_question(query) else {
-            return servfail_response(query);
+            return (servfail_response(query), false);
         };
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             state.stats.queries += 1;
         }
         if question.name == dns_control::CANARY {
-            return blocked_response(query, question.end, 0);
+            return (blocked_response(query, question.end, 0), false);
         }
         let app = source.and_then(|addr| self.process_for(addr, protocol));
         let decision = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if honor_manual_block
+                && state.rules.custom_block.iter().any(|domain| {
+                    question.name == *domain
+                        || question.name.strip_suffix(domain)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            {
+                drop(state);
+                self.note_block(&question.name, "manually blocked domain", None);
+                return (blocked_response(query, question.end, 3), true);
+            }
             evaluate(
                 &state.index,
                 &state.rules,
@@ -1105,7 +1137,7 @@ impl Engine {
         };
         if decision.action == Action::Block {
             self.note_block(&question.name, &decision.reason, app.as_ref());
-            return blocked_response(query, question.end, 3);
+            return (blocked_response(query, question.end, 3), true);
         }
         match self.forward(query) {
             Ok(response) => {
@@ -1117,13 +1149,13 @@ impl Engine {
                 };
                 if blocked_ip {
                     self.note_block_ip(&question.name, app.as_ref());
-                    return blocked_response(query, question.end, 3);
+                    return (blocked_response(query, question.end, 3), true);
                 }
                 {
                     let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                     state.stats.forwarded += 1;
                 }
-                response
+                (response, false)
             }
             Err(err) => {
                 {
@@ -1131,7 +1163,7 @@ impl Engine {
                     state.stats.errors += 1;
                 }
                 self.log("error", format!("DNS upstream failed for {}: {err}", question.name));
-                servfail_response(query)
+                (servfail_response(query), false)
             }
         }
     }
