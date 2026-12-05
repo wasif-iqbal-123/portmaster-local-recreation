@@ -11,6 +11,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -19,6 +20,7 @@ import android.util.Log;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.Inet6Address;
 import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executors;
@@ -49,6 +51,8 @@ public final class DnsVpn extends VpnService {
     private Network current;
     private String servers = "";
     private boolean strictPrivateDns;
+    private boolean upstreamIpv6;
+    private boolean tunnelIpv6;
     private boolean forwarding;
     private boolean registered;
     private boolean closed;
@@ -158,19 +162,29 @@ public final class DnsVpn extends VpnService {
         }
         StringBuilder addresses = new StringBuilder();
         boolean strict = false;
+        // Keep the existing tunnel and its local DNS addresses while offline.
+        boolean ipv6 = tunnel != null && tunnelIpv6;
         if (selected != null) {
             LinkProperties links = physical.get(selected);
+            ipv6 = false;
+            for (RouteInfo route : links.getRoutes()) {
+                if (route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet6Address) {
+                    ipv6 = true;
+                    break;
+                }
+            }
             for (InetAddress dns : links.getDnsServers()) addresses.append(dns.getHostAddress()).append(' ');
             strict = Build.VERSION.SDK_INT >= 28 && links.getPrivateDnsServerName() != null;
         }
         boolean switched = !Objects.equals(current, selected);
-        if (!switched && servers.contentEquals(addresses) && strict == strictPrivateDns) return;
+        if (!switched && servers.contentEquals(addresses) && strict == strictPrivateDns && ipv6 == upstreamIpv6) return;
 
         revision++;
         failures = 0;
         current = selected;
         servers = addresses.toString();
         strictPrivateDns = strict;
+        upstreamIpv6 = ipv6;
         if (switched) setForwarding(false);
         if (strict) {
             release();
@@ -252,7 +266,7 @@ public final class DnsVpn extends VpnService {
                 } else if (healthy) {
                     failures = 0;
                     setForwarding(true);
-                    if (tunnel == null) openTunnel();
+                    if (tunnel == null || tunnelIpv6 != upstreamIpv6) openTunnel();
                     else if (active) showStatus("DNS filtering and connection monitoring active");
                     if (!closed) scheduleCheck(HEALTHY_CHECK_MS);
                 } else if (tunnel != null && ++failures == 1) {
@@ -281,15 +295,24 @@ public final class DnsVpn extends VpnService {
     private void openTunnel() throws Exception {
         Builder builder = new Builder().setSession("Portmaster-Local").setMtu(1500)
             .addAddress("198.18.0.1", 32).addDnsServer("198.18.0.2").addRoute("0.0.0.0", 0)
-            .addAddress("fd42:5d:95::1", 128).addDnsServer("fd42:5d:95::2").addRoute("::", 0)
             .setBlocking(false).setUnderlyingNetworks(underlying());
+        if (upstreamIpv6) {
+            builder.addAddress("fd42:5d:95::1", 128).addDnsServer("fd42:5d:95::2").addRoute("::", 0);
+        }
         builder.addDisallowedApplication(getPackageName());
-        tunnel = builder.establish();
-        if (tunnel == null) {
+        ParcelFileDescriptor next = builder.establish();
+        if (next == null) {
             remember(false);
             stopFiltering("VPN unavailable. Check Karma Firewall or Android VPN settings.");
             return;
         }
+        // Android switches routing at establish(). Retire the old worker only
+        // after its replacement exists, including on an in-place family change.
+        ParcelFileDescriptor previous = tunnel;
+        tunnel = next;
+        tunnelIpv6 = upstreamIpv6;
+        active = false;
+        if (previous != null) previous.close();
         ParcelFileDescriptor workerFd = tunnel.dup();
         long epoch = Mobile.openRoute(forwarding);
         activeEpoch = epoch;

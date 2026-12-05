@@ -365,7 +365,7 @@ public final class Dashboard extends Activity {
 
     private void changeVpn() {
         if (DnsVpn.alwaysOn) {
-            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } else if (DnsVpn.running) {
             startService(new Intent(this, DnsVpn.class).setAction(DnsVpn.STOP));
         } else if (!startPending) {
@@ -722,6 +722,12 @@ public final class Dashboard extends Activity {
     }
 
     @Override protected void onResume() { super.onResume(); resumed = true; refresh.run(); }
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // Some launchers offer the foreground task for swiping even when
+        // excludeFromRecents is set. Removing our own task keeps the VPN alive.
+        if (DnsVpn.running && !isInMultiWindowMode()) finishAndRemoveTask();
+    }
     @Override protected void onPause() { resumed = false; main.removeCallbacks(refresh); super.onPause(); }
     @Override protected void onDestroy() { main.removeCallbacksAndMessages(null); super.onDestroy(); }
 }

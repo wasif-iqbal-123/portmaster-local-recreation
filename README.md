@@ -8,7 +8,7 @@ A local DNS filter with automatic blocklist updates. Windows and Linux use the R
 | --- | --- | --- |
 | Windows 10/11 x64 | [Windows setup](dist/Portmaster-Local_0.1.1_x64-setup.exe?raw=1) | Quit the older app from its tray menu, install the update, then open the app as administrator and select **Apply on active interface**. |
 | PikaOS / Debian 13 amd64 | [Debian package](dist/Portmaster-Local_0.1.1_amd64.deb?raw=1) | Install with the command below. Open **Portmaster-Local** and select **Apply on active interface**. System-wide integration uses `systemd-resolved` and requires permission to change link DNS. |
-| Android 8.0 and newer | [Android 0.1.4 APK](dist/Portmaster-Local_0.1.4_android.apk?raw=1) | Install over your existing copy, pause Karma Firewall or any other active VPN, then tap **Start protection** once to enable protection and startup after reboot. Accept Android's VPN prompt if it appears. The APK includes ARM64, ARMv7, and x86-64. |
+| Android 8.0 and newer | [Android 0.1.5 APK](dist/Portmaster-Local_0.1.5_android.apk?raw=1) | Install over your existing copy, pause Karma Firewall or any other active VPN, then tap **Start protection** once to enable protection and startup after reboot. Accept Android's VPN prompt if it appears. The APK includes ARM64, ARMv7, and x86-64. |
 
 ```sh
 sudo apt install ./Portmaster-Local_0.1.1_amd64.deb
@@ -28,7 +28,7 @@ Android gives each profile one VPN slot. Portmaster-Local and Karma Firewall use
 
 Protection stays on when both Wi-Fi and cellular data are off. When connectivity returns, Portmaster checks DNS and reconnects automatically. Sustained upstream failures cause it to release its VPN routes so the phone can use its network while Portmaster retries.
 
-Some launchers, including the tested Vivo Funtouch launcher, force-stop the app when you swipe its Recents card. Tap **Close dashboard** to remove Portmaster from Recents while its VPN stays active.
+While protection is running, leaving the dashboard dismisses its task. The Vivo launcher has no Portmaster card to swipe, and the VPN keeps filtering. Reopen the dashboard from the app icon or the VPN notification. The VPN advertises IPv6 internet access when the underlying network has an IPv6 default route. On IPv4-only Wi-Fi, Brave and its in-app browser tabs use IPv4.
 
 After a reboot, protection resumes once you first unlock the phone if you left it on. **Stop protection** also turns off startup after reboot. You can optionally have Android supervise the service with **Always-on VPN**. Leave **Block connections without VPN** off to allow connectivity during recovery.
 
