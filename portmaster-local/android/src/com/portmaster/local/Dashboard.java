@@ -7,19 +7,23 @@ import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.BaseAdapter;
+import android.widget.BaseExpandableListAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ExpandableListView;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -34,9 +38,12 @@ import org.json.JSONObject;
 import java.net.IDN;
 import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
@@ -46,27 +53,32 @@ public final class Dashboard extends Activity {
     private static final int CONNECTIONS = 0;
     private static final int FILTERS = 1;
     private static final int BLOCKED = 2;
+    private static final List<String> CATEGORY_ORDER = Arrays.asList(
+        "Ads & Trackers", "Mixed Ads/Trackers/Malware", "Malware", "Deception",
+        "NSFW", "Unbreak Popular Websites", "Big Tech", "Experiments");
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Button[] tabs = new Button[3];
     private final Button[] directions = new Button[3];
     private final View[] panels = new View[3];
     private final List<JSONObject> sources = new ArrayList<>();
+    private final List<FilterGroup> groups = new ArrayList<>();
     private final List<JSONObject> connections = new ArrayList<>();
     private final List<JSONObject> visibleConnections = new ArrayList<>();
     private final List<String> blocked = new ArrayList<>();
     private final DateFormat times = DateFormat.getTimeInstance(DateFormat.SHORT);
 
     private RowsAdapter connectionRows;
-    private RowsAdapter filterRows;
+    private FilterGroupsAdapter filterRows;
     private RowsAdapter blockedRows;
     private Button toggle, update;
     private TextView status, stats, filterStatus;
-    private Switch adult;
+    private ExpandableListView filterList;
     private EditText domain;
     private String appliedSources = "", appliedConnections = "", appliedBlocks = "";
     private int tab = CONNECTIONS, direction;
+    private int filterEdits, filterRevision;
     private int background, surface, ink, subtle, accent, tint;
     private boolean resumed, refreshing, changing, startPending;
 
@@ -212,12 +224,9 @@ public final class Dashboard extends Activity {
     private View filterPanel() {
         LinearLayout panel = panel();
         LinearLayout controls = row();
-        adult = new Switch(this);
-        adult.setText("NSFW filter");
-        adult.setTextColor(ink);
-        adult.setMinHeight(dp(48));
-        adult.setSwitchPadding(dp(10));
-        controls.addView(adult, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView heading = text("Filter groups", 16, ink, true);
+        heading.setPadding(dp(4), 0, 0, 0);
+        controls.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
         update = button("Update lists");
         update.setOnClickListener(v -> change(() -> Mobile.requestUpdate(), "Update requested"));
         controls.addView(update);
@@ -225,43 +234,43 @@ public final class Dashboard extends Activity {
         filterStatus = text("Enabled lists download automatically.", 12, subtle, false);
         filterStatus.setPadding(dp(4), 0, dp(4), dp(7));
         panel.addView(filterStatus);
-        filterRows = new RowsAdapter() {
-            @Override public int getCount() { return sources.size(); }
-            @Override public Object getItem(int position) { return sources.get(position); }
-            @Override public long getItemId(int position) { return sources.get(position).optString("id").hashCode(); }
-            @Override public boolean hasStableIds() { return true; }
-            @Override public View getView(int position, View reusable, ViewGroup parent) {
-                FilterRow view = reusable instanceof FilterRow ? (FilterRow) reusable : new FilterRow();
-                JSONObject source = sources.get(position);
-                String label = source.optString("name");
-                String id = source.optString("id");
-                boolean enabled = source.optBoolean("enabled");
-                int count = source.optInt("count");
-                String state = !enabled ? "Off" : count > 0 ? number(count) + " entries loaded" : "Enabled · download pending";
-                String error = source.optString("error", "");
-                if (enabled && !error.isEmpty() && !"null".equals(error)) {
-                    state += " · update failed";
-                }
-                view.title.setText(label);
-                view.detail.setText(source.optString("category") + " · " + state);
-                view.selection.setOnCheckedChangeListener(null);
-                view.selection.setChecked(enabled);
-                view.selection.setContentDescription(label);
-                view.selection.setOnCheckedChangeListener((button, checked) -> {
-                    if (changing) {
-                        view.selection.setOnCheckedChangeListener(null);
-                        view.selection.setChecked(enabled);
-                        appliedSources = "";
-                        fetch();
-                    } else {
-                        change(() -> Mobile.setFilter(id, false, checked), null);
-                    }
-                });
-                return view;
-            }
-        };
-        list(panel, filterRows, emptyText("Loading filter lists…"));
+        filterList = new ExpandableListView(this);
+        filterList.setGroupIndicator(null);
+        filterList.setChildDivider(new android.graphics.drawable.ColorDrawable(background));
+        filterRows = new FilterGroupsAdapter();
+        filterList.setAdapter(filterRows);
+        placeList(panel, filterList, emptyText("Loading filter lists…"));
         return panel;
+    }
+
+    private void editFilter(String key, boolean category, boolean enabled) {
+        String field = category ? "category" : "id";
+        for (JSONObject source : sources) {
+            if (key.equals(source.optString(field))) {
+                try {
+                    source.put("enabled", enabled);
+                } catch (JSONException error) {
+                    throw new IllegalStateException(error);
+                }
+            }
+        }
+        filterRevision++;
+        filterEdits++;
+        filterStatus.setText("Saving filter changes…");
+        filterRows.notifyDataSetChanged();
+
+        // Every tap is queued in order. A polling snapshot taken before the
+        // last edit must never replace the switches' pending selections.
+        WORKER.execute(() -> {
+            String error = Mobile.setFilter(key, category, enabled);
+            main.post(() -> {
+                filterEdits--;
+                if (isDestroyed()) return;
+                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+                appliedSources = "";
+                fetch();
+            });
+        });
     }
 
     private View blockPanel() {
@@ -353,7 +362,9 @@ public final class Dashboard extends Activity {
     }
 
     private void changeVpn() {
-        if (DnsVpn.running) {
+        if (DnsVpn.alwaysOn) {
+            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+        } else if (DnsVpn.running) {
             startService(new Intent(this, DnsVpn.class).setAction(DnsVpn.STOP));
         } else if (!startPending) {
             Intent consent = VpnService.prepare(this);
@@ -365,7 +376,7 @@ public final class Dashboard extends Activity {
     private void startFilter() {
         startPending = true;
         renderStatus();
-        startForegroundService(new Intent(this, DnsVpn.class));
+        startForegroundService(new Intent(this, DnsVpn.class).setAction(DnsVpn.START));
         main.postDelayed(() -> {
             startPending = false;
             renderStatus();
@@ -382,7 +393,7 @@ public final class Dashboard extends Activity {
         String text = startPending && !DnsVpn.running ? "Starting protection…" : DnsVpn.status;
         status.setText(text);
         status.setTextColor(DnsVpn.active ? accent : ink);
-        toggle.setText(DnsVpn.running ? "Stop protection" : "Start protection");
+        toggle.setText(DnsVpn.alwaysOn ? "VPN settings" : DnsVpn.running ? "Stop protection" : "Start protection");
         toggle.setEnabled(!startPending || DnsVpn.running);
     }
 
@@ -390,9 +401,11 @@ public final class Dashboard extends Activity {
         if (!resumed || refreshing || isDestroyed()) return;
         refreshing = true;
         boolean needConnections = tab == CONNECTIONS;
-        worker.execute(() -> {
+        int revision = filterRevision;
+        WORKER.execute(() -> {
             String error = Mobile.init(getFilesDir().getAbsolutePath());
-            String state = error == null ? Mobile.state() : "{}";
+            boolean canDownload = getSystemService(ConnectivityManager.class).getActiveNetwork() != null;
+            String state = error == null ? Mobile.state(canDownload) : "{}";
             String traffic = error == null && needConnections ? Mobile.connections() : null;
             main.post(() -> {
                 refreshing = false;
@@ -402,7 +415,7 @@ public final class Dashboard extends Activity {
                     return;
                 }
                 try {
-                    renderData(new JSONObject(state), traffic);
+                    renderData(new JSONObject(state), traffic, revision == filterRevision && filterEdits == 0);
                 } catch (JSONException err) {
                     stats.setText("Could not read filter status");
                 }
@@ -410,45 +423,46 @@ public final class Dashboard extends Activity {
         });
     }
 
-    private void renderData(JSONObject state, String data) throws JSONException {
+    private void renderFilters(JSONObject state) throws JSONException {
         JSONArray catalog = state.optJSONArray("sources");
         if (catalog == null) return;
-        int enabled = 0, loaded = 0, adultEnabled = 0, adultLoaded = 0;
+        int enabled = 0, loaded = 0;
         for (int i = 0; i < catalog.length(); i++) {
             JSONObject source = catalog.getJSONObject(i);
             if (!source.optBoolean("enabled")) continue;
-            boolean ready = source.optInt("count") > 0;
-            boolean nsfw = "NSFW".equals(source.optString("category"));
             enabled++;
-            if (nsfw) adultEnabled++;
-            if (ready) {
-                loaded++;
-                if (nsfw) adultLoaded++;
-            }
+            if (source.optInt("count") > 0) loaded++;
         }
-        String adultState = adultLoaded > 0 ? "NSFW ready" : adultEnabled > 0 ? "NSFW pending" : "NSFW off";
-        stats.setText(adultState + " · " + loaded + "/" + enabled + " lists loaded · "
+        stats.setText(loaded + "/" + enabled + " lists loaded · "
             + number(state.optLong("blocked")) + " blocked");
         String filterState = state.optBoolean("updating")
             ? "Updating " + state.optString("update_current")
             : number(state.optLong("domains")) + " loaded domains. Enabled lists update automatically.";
         filterStatus.setText(filterState);
         update.setEnabled(!changing);
-        adult.setEnabled(!changing);
-        adult.setOnCheckedChangeListener(null);
-        adult.setChecked(adultEnabled > 0);
-        adult.setOnCheckedChangeListener((control, checked) -> change(
-            () -> Mobile.setFilter("NSFW", true, checked), null));
-
         String sourceVersion = catalog.toString();
         if (!sourceVersion.equals(appliedSources)) {
             appliedSources = sourceVersion;
             sources.clear();
-            for (int i = 0; i < catalog.length(); i++) sources.add(catalog.getJSONObject(i));
-            // Keep adult filters at the top and avoid moving switches within a category.
-            sources.sort((a, b) -> Boolean.compare(!"NSFW".equals(a.optString("category")), !"NSFW".equals(b.optString("category"))));
+            Map<String, FilterGroup> byCategory = new LinkedHashMap<>();
+            for (int i = 0; i < catalog.length(); i++) {
+                JSONObject item = catalog.getJSONObject(i);
+                String category = item.optString("category");
+                sources.add(item);
+                byCategory.computeIfAbsent(category, FilterGroup::new).lists.add(item);
+            }
+            groups.clear();
+            for (String category : CATEGORY_ORDER) {
+                FilterGroup group = byCategory.remove(category);
+                if (group != null) groups.add(group);
+            }
+            groups.addAll(byCategory.values());
             filterRows.notifyDataSetChanged();
         }
+    }
+
+    private void renderData(JSONObject state, String data, boolean currentFilters) throws JSONException {
+        if (currentFilters) renderFilters(state);
         JSONArray rules = state.optJSONArray("custom_blocks");
         String ruleVersion = rules == null ? "[]" : rules.toString();
         if (!ruleVersion.equals(appliedBlocks)) {
@@ -482,7 +496,7 @@ public final class Dashboard extends Activity {
     private void change(Supplier<String> action, String message, Runnable completed) {
         if (changing) return;
         changing = true;
-        worker.execute(() -> {
+        WORKER.execute(() -> {
             String init = Mobile.init(getFilesDir().getAbsolutePath());
             String error = init == null ? action.get() : init;
             main.post(() -> {
@@ -534,16 +548,20 @@ public final class Dashboard extends Activity {
     }
 
     private ListView list(LinearLayout panel, RowsAdapter adapter, TextView empty) {
-        FrameLayout area = new FrameLayout(this);
         ListView list = new ListView(this);
+        list.setAdapter(adapter);
+        placeList(panel, list, empty);
+        return list;
+    }
+
+    private void placeList(LinearLayout panel, ListView list, TextView empty) {
+        FrameLayout area = new FrameLayout(this);
         list.setDivider(new android.graphics.drawable.ColorDrawable(background));
         list.setDividerHeight(dp(4));
-        list.setAdapter(adapter);
         area.addView(list, new FrameLayout.LayoutParams(-1, -1));
         area.addView(empty, new FrameLayout.LayoutParams(-1, -2));
         list.setEmptyView(empty);
         panel.addView(area, new LinearLayout.LayoutParams(-1, 0, 1));
-        return list;
     }
 
     private TextView text(String value, int size, int color, boolean strong) {
@@ -606,9 +624,78 @@ public final class Dashboard extends Activity {
         }
     }
 
+    private static final class FilterGroup {
+        final String id;
+        final List<JSONObject> lists = new ArrayList<>();
+
+        FilterGroup(String id) { this.id = id; }
+
+        String title() {
+            switch (id) {
+                case "": return "Other Filters";
+                case "Mixed Ads/Trackers/Malware": return "Ads, Trackers & Malware";
+                case "Deception": return "Phishing & Fraud";
+                default: return id;
+            }
+        }
+    }
+
+    private final class FilterGroupsAdapter extends BaseExpandableListAdapter {
+        @Override public int getGroupCount() { return groups.size(); }
+        @Override public FilterGroup getGroup(int group) { return groups.get(group); }
+        @Override public long getGroupId(int group) { return getGroup(group).id.hashCode(); }
+        @Override public int getChildrenCount(int group) { return getGroup(group).lists.size(); }
+        @Override public JSONObject getChild(int group, int child) { return getGroup(group).lists.get(child); }
+        @Override public long getChildId(int group, int child) { return getChild(group, child).optString("id").hashCode(); }
+        @Override public boolean hasStableIds() { return true; }
+        @Override public boolean isChildSelectable(int group, int child) { return false; }
+
+        @Override public View getGroupView(int position, boolean expanded, View reusable, ViewGroup parent) {
+            FilterRow view = reusable instanceof FilterRow ? (FilterRow) reusable : new FilterRow();
+            FilterGroup group = getGroup(position);
+            String name = group.title();
+            int enabled = 0, loaded = 0;
+            for (JSONObject source : group.lists) {
+                if (source.optBoolean("enabled")) {
+                    enabled++;
+                    if (source.optInt("count") > 0) loaded++;
+                }
+            }
+            view.setPadding(dp(12), dp(7), dp(12), dp(7));
+            view.title.setText((expanded ? "▾  " : "▸  ") + name);
+            view.detail.setText(enabled + "/" + group.lists.size() + " enabled · " + loaded + " loaded");
+            view.description.setContentDescription((expanded ? "Collapse " : "Expand ") + name);
+            view.description.setOnClickListener(v -> {
+                if (filterList.isGroupExpanded(position)) filterList.collapseGroup(position);
+                else filterList.expandGroup(position);
+            });
+            view.bindSwitch(name + " group", enabled > 0, checked -> editFilter(group.id, true, checked));
+            return view;
+        }
+
+        @Override public View getChildView(int group, int child, boolean last, View reusable, ViewGroup parent) {
+            FilterRow view = reusable instanceof FilterRow ? (FilterRow) reusable : new FilterRow();
+            JSONObject source = getChild(group, child);
+            String label = source.optString("name");
+            boolean enabled = source.optBoolean("enabled");
+            int count = source.optInt("count");
+            String state = !enabled ? "Off" : count > 0 ? number(count) + " entries loaded" : "Enabled · download pending";
+            if (enabled && !source.isNull("error")) state += " · update failed";
+            view.setPadding(dp(24), dp(4), dp(12), dp(4));
+            view.title.setText(label);
+            view.detail.setText(state);
+            view.description.setContentDescription(null);
+            view.description.setOnClickListener(null);
+            view.description.setClickable(false);
+            view.bindSwitch(label, enabled, checked -> editFilter(source.optString("id"), false, checked));
+            return view;
+        }
+    }
+
     private final class FilterRow extends LinearLayout {
         final TextView title = text("", 15, ink, true);
         final TextView detail = text("", 12, subtle, false);
+        final LinearLayout description = column();
         final Switch selection = new Switch(Dashboard.this);
 
         FilterRow() {
@@ -616,13 +703,19 @@ public final class Dashboard extends Activity {
             setGravity(Gravity.CENTER_VERTICAL);
             setPadding(dp(12), dp(7), dp(12), dp(7));
             setBackground(panelBackground(surface));
-            LinearLayout description = column();
             description.addView(title);
             description.addView(detail);
             addView(description, new LinearLayout.LayoutParams(0, -2, 1));
             selection.setMinWidth(dp(48));
             selection.setMinHeight(dp(48));
             addView(selection);
+        }
+
+        void bindSwitch(String label, boolean enabled, java.util.function.Consumer<Boolean> change) {
+            selection.setOnCheckedChangeListener(null);
+            selection.setChecked(enabled);
+            selection.setContentDescription(label);
+            selection.setOnCheckedChangeListener((button, checked) -> change.accept(checked));
         }
     }
 
@@ -633,5 +726,5 @@ public final class Dashboard extends Activity {
 
     @Override protected void onResume() { super.onResume(); resumed = true; refresh.run(); }
     @Override protected void onPause() { resumed = false; main.removeCallbacks(refresh); super.onPause(); }
-    @Override protected void onDestroy() { worker.shutdownNow(); main.removeCallbacksAndMessages(null); super.onDestroy(); }
+    @Override protected void onDestroy() { main.removeCallbacksAndMessages(null); super.onDestroy(); }
 }

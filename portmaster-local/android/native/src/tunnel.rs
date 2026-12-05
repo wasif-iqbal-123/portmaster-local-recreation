@@ -9,10 +9,7 @@ use std::{
     io::{self, Read, Write},
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
-    },
+    sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
 };
@@ -20,9 +17,9 @@ use tokio::{
     io::unix::AsyncFd,
     io::{self as aio, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
-    sync::Semaphore,
+    sync::{watch, Notify, Semaphore},
     task::JoinSet,
-    time::{interval, timeout},
+    time::timeout,
 };
 
 const MTU: u16 = 1500;
@@ -32,7 +29,7 @@ const DNS_IDLE: Duration = Duration::from_secs(20);
 
 struct Tun {
     fd: AsyncFd<File>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<Notify>,
 }
 
 impl AsyncRead for Tun {
@@ -49,7 +46,7 @@ impl AsyncRead for Tun {
                     return Poll::Ready(Ok(()));
                 }
                 Ok(result) => {
-                    self.failed.store(true, Relaxed);
+                    self.failed.notify_one();
                     return Poll::Ready(Err(result
                         .err()
                         .unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into())));
@@ -82,18 +79,44 @@ impl AsyncWrite for Tun {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Route {
+    pub generation: i64,
+    pub online: bool,
+}
+
+pub enum Event {
+    Ready,
+    DnsFailure,
+}
+
+struct Resolver {
+    engine: Arc<Engine>,
+    workers: Arc<Semaphore>,
+    failed: Arc<Notify>,
+    online: bool,
+}
+
 pub fn serve(
     fd: File,
     engine: Arc<Engine>,
-    active: impl Fn() -> bool,
-    ready: impl FnOnce(),
+    mut route: watch::Receiver<Route>,
+    generation: i64,
+    mut report: impl FnMut(Event),
 ) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // ipstack closes TCP streams with block_in_place, which requires the
+    // multithreaded scheduler even when one worker is enough for the tunnel.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .max_blocking_threads(DNS_WORKERS)
         .build()?;
     let result = runtime.block_on(async {
-        let failed = Arc::new(AtomicBool::new(false));
+        let state = *route.borrow_and_update();
+        if state.generation != generation {
+            return Ok(());
+        }
+        let failed = Arc::new(Notify::new());
         // The Android worker transfers ownership of an open, nonblocking TUN fd.
         // File is kept inside AsyncFd and its descriptor is never replaced.
         let device = Tun {
@@ -107,46 +130,61 @@ pub fn serve(
         tcp.timeout = Duration::from_secs(300);
         config.with_tcp_config(tcp);
         let mut stack = IpStack::new(config, device);
-        let queries = Arc::new(Semaphore::new(DNS_WORKERS));
+        let workers = Arc::new(Semaphore::new(DNS_WORKERS));
+        let dns_failed = Arc::new(Notify::new());
+        let resolver = |online| {
+            Arc::new(Resolver {
+                engine: engine.clone(),
+                workers: workers.clone(),
+                failed: dns_failed.clone(),
+                online,
+            })
+        };
+        let mut dns = resolver(state.online);
         let mut running = JoinSet::new();
-        let mut check = interval(Duration::from_millis(100));
-        if active() {
-            ready();
-        }
-        while active() {
+        report(Event::Ready);
+        loop {
             tokio::select! {
+                biased;
+                changed = route.changed() => {
+                    let state = *route.borrow_and_update();
+                    if changed.is_err() || state.generation != generation { return Ok(()); }
+                    // Existing streams were opened on the previous physical route.
+                    running.abort_all();
+                    dns = resolver(state.online);
+                }
+                _ = failed.notified() => return Err(io::ErrorKind::BrokenPipe.into()),
+                _ = dns_failed.notified() => {
+                    if dns.online { report(Event::DnsFailure); }
+                }
+                _ = running.join_next(), if !running.is_empty() => {}
                 stream = stack.accept() => {
                     let stream = stream?;
                     if !matches!(stream, IpStackStream::Tcp(_) | IpStackStream::Udp(_)) {
                         continue;
                     }
-                    let dns = stream.peer_addr().port() == 53;
-                    let limit = CONNECTION_LIMIT + if dns { DNS_WORKERS * 2 } else { 0 };
-                    if running.len() < limit {
-                        running.spawn(run_connection(stream, engine.clone(), queries.clone()));
+                    let is_dns = stream.peer_addr().port() == 53;
+                    let limit = CONNECTION_LIMIT + if is_dns { DNS_WORKERS * 2 } else { 0 };
+                    if (is_dns || dns.online) && running.len() < limit {
+                        running.spawn(run_connection(stream, dns.clone()));
                     }
-                }
-                _ = running.join_next(), if !running.is_empty() => {}
-                _ = check.tick() => {
-                    if failed.load(Relaxed) { return Err(io::ErrorKind::BrokenPipe.into()); }
                 }
             }
         }
-        Ok(())
     });
     runtime.shutdown_timeout(Duration::from_millis(250));
     result
 }
 
-async fn run_connection(stream: IpStackStream, engine: Arc<Engine>, queries: Arc<Semaphore>) {
+async fn run_connection(stream: IpStackStream, resolver: Arc<Resolver>) {
     let local = stream.local_addr();
     let remote = stream.peer_addr();
     match (stream, remote.port()) {
         (IpStackStream::Tcp(s), 53) => {
-            let _ = dns_tcp(s, engine, queries).await;
+            let _ = dns_tcp(s, &resolver).await;
         }
         (IpStackStream::Udp(s), 53) => {
-            let _ = dns_udp(s, engine, queries).await;
+            let _ = dns_udp(s, &resolver).await;
         }
         (IpStackStream::Tcp(s), _) => {
             let row = Session::open("TCP", local, remote, None);
@@ -166,11 +204,7 @@ async fn run_connection(stream: IpStackStream, engine: Arc<Engine>, queries: Arc
     }
 }
 
-async fn dns_tcp(
-    mut stream: IpStackTcpStream,
-    engine: Arc<Engine>,
-    queries: Arc<Semaphore>,
-) -> io::Result<()> {
+async fn dns_tcp(mut stream: IpStackTcpStream, resolver: &Resolver) -> io::Result<()> {
     loop {
         let len = timeout(DNS_IDLE, stream.read_u16()).await?? as usize;
         if len < 12 {
@@ -182,8 +216,7 @@ async fn dns_tcp(
             "DNS/TCP",
             stream.local_addr(),
             stream.peer_addr(),
-            &engine,
-            &queries,
+            resolver,
             query,
         )
         .await;
@@ -196,11 +229,7 @@ async fn dns_tcp(
     }
 }
 
-async fn dns_udp(
-    mut stream: IpStackUdpStream,
-    engine: Arc<Engine>,
-    queries: Arc<Semaphore>,
-) -> io::Result<()> {
+async fn dns_udp(mut stream: IpStackUdpStream, resolver: &Resolver) -> io::Result<()> {
     let mut packet = vec![0; MTU as usize];
     loop {
         let len = timeout(DNS_IDLE, stream.read(&mut packet)).await??;
@@ -212,8 +241,7 @@ async fn dns_udp(
             "DNS/UDP",
             stream.local_addr(),
             stream.peer_addr(),
-            &engine,
-            &queries,
+            resolver,
             query.to_vec(),
         )
         .await;
@@ -234,8 +262,7 @@ async fn dns_query(
     protocol: &'static str,
     local: SocketAddr,
     remote: SocketAddr,
-    engine: &Arc<Engine>,
-    queries: &Arc<Semaphore>,
+    resolver: &Resolver,
     query: Vec<u8>,
 ) -> (Vec<u8>, Session) {
     let question = parse_question(&query);
@@ -245,18 +272,29 @@ async fn dns_query(
         .unwrap_or_default();
     let row = Session::open(protocol, local, remote, question.map(|q| q.name));
     row.sent(query.len());
-    let answer = match queries.clone().try_acquire_owned() {
-        Ok(permit) => {
-            let engine = engine.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                engine.handle_mobile_query(&query)
-            })
-            .await
-            .ok()
+    let answer = if resolver.online {
+        match resolver.workers.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let engine = resolver.engine.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    engine.handle_mobile_query(&query, true)
+                })
+                .await
+                .ok()
+            }
+            Err(_) => None,
         }
-        Err(_) => None,
+    } else {
+        Some(resolver.engine.handle_mobile_query(&query, false))
     };
+    if resolver.online
+        && answer
+            .as_ref()
+            .is_some_and(|(reply, _)| reply.get(3).is_some_and(|flags| flags & 15 == 2))
+    {
+        resolver.failed.notify_one();
+    }
     let (reply, blocked) = answer.unwrap_or((fallback, false));
     let state = if blocked {
         Outcome::Blocked

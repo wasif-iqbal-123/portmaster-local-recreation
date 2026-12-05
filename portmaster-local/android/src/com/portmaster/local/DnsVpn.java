@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -13,6 +14,7 @@ import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.IOException;
@@ -21,14 +23,24 @@ import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public final class DnsVpn extends VpnService {
+    static final String START = "com.portmaster.local.START";
     static final String STOP = "com.portmaster.local.STOP";
+    private static final String PREFS = "vpn";
+    private static final String REQUESTED = "requested";
     private static final String CHANNEL = "dns";
     private static final int NOTIFICATION = 1;
+    private static final long HEALTHY_CHECK_MS = TimeUnit.MINUTES.toMillis(3);
+    private static final long CONFIRM_FAILURE_MS = 3_000;
+    private static final long RETRY_MS = 15_000;
+    private static final long FAILURE_PROBE_SPACING_MS = 5_000;
+
     static volatile boolean running;
     static volatile boolean active;
+    static volatile boolean alwaysOn;
     static volatile String status = "Protection off";
 
     private final ScheduledExecutorService checks = Executors.newSingleThreadScheduledExecutor();
@@ -37,11 +49,25 @@ public final class DnsVpn extends VpnService {
     private Network current;
     private String servers = "";
     private boolean strictPrivateDns;
+    private boolean forwarding;
+    private boolean registered;
+    private boolean closed;
+    private boolean checking;
     private long revision;
     private long activeEpoch;
-    private volatile boolean closed;
+    private long lastProbe;
+    private long checkDue;
     private int failures;
     private ParcelFileDescriptor tunnel;
+    private ScheduledFuture<?> nextCheck;
+
+    static boolean requested(Context context) {
+        return context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(REQUESTED, false);
+    }
+
+    private void remember(boolean enabled) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(REQUESTED, enabled).apply();
+    }
 
     private final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
         @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) {
@@ -67,14 +93,29 @@ public final class DnsVpn extends VpnService {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Local DNS filter", NotificationManager.IMPORTANCE_LOW));
         running = true;
-        status = "Checking network DNS";
+        status = "Starting protection";
         startForeground(NOTIFICATION, notification());
-        NetworkRequest request = new NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build();
-        networks.registerNetworkCallback(request, callback);
-        checks.scheduleWithFixedDelay(this::check, 0, 8, TimeUnit.SECONDS);
+    }
+
+    @Override public synchronized int onStartCommand(Intent intent, int flags, int id) {
+        alwaysOn = Build.VERSION.SDK_INT >= 29 && isAlwaysOn();
+        String action = intent == null ? null : intent.getAction();
+        if (STOP.equals(action) && !alwaysOn) {
+            remember(false);
+            stopFiltering("Protection off");
+            return START_NOT_STICKY;
+        }
+        if (START.equals(action)) remember(true);
+        if (!registered && !closed) {
+            NetworkRequest request = new NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build();
+            networks.registerNetworkCallback(request, callback);
+            registered = true;
+            scheduleCheck(0);
+        }
+        return START_STICKY;
     }
 
     private Notification notification() {
@@ -96,8 +137,8 @@ public final class DnsVpn extends VpnService {
         }
     }
 
-    // Watch the physical networks. Once the VPN is running, Android's default
-    // network callback can refer to the tunnel it has just created.
+    // Watch the physical networks. A default-network callback could select
+    // the VPN itself once Android adds its routes.
     private void selectNetwork() {
         if (closed) return;
         Network selected = null;
@@ -110,7 +151,10 @@ public final class DnsVpn extends VpnService {
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 4;
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) score += 2;
             if (network.equals(current)) score++;
-            if (score > best) { best = score; selected = network; }
+            if (score > best) {
+                best = score;
+                selected = network;
+            }
         }
         StringBuilder addresses = new StringBuilder();
         boolean strict = false;
@@ -119,65 +163,118 @@ public final class DnsVpn extends VpnService {
             for (InetAddress dns : links.getDnsServers()) addresses.append(dns.getHostAddress()).append(' ');
             strict = Build.VERSION.SDK_INT >= 28 && links.getPrivateDnsServerName() != null;
         }
-        if (Objects.equals(current, selected) && servers.contentEquals(addresses) && strictPrivateDns == strict) return;
-        release();
+        boolean switched = !Objects.equals(current, selected);
+        if (!switched && servers.contentEquals(addresses) && strict == strictPrivateDns) return;
+
         revision++;
         failures = 0;
         current = selected;
         servers = addresses.toString();
         strictPrivateDns = strict;
+        if (switched) setForwarding(false);
+        if (strict) {
+            release();
+            networks.bindProcessToNetwork(null);
+            cancelCheck();
+            showStatus("Paused while Android uses a custom Private DNS provider");
+            return;
+        }
+        if (tunnel != null) setUnderlyingNetworks(underlying());
         if (current == null) {
             networks.bindProcessToNetwork(null);
-            showStatus("Waiting for internet");
-        } else if (strictPrivateDns) {
-            networks.bindProcessToNetwork(null);
-            showStatus("Paused while Android uses a custom Private DNS provider");
+            if (tunnel != null) {
+                cancelCheck();
+                showStatus("Offline · protection is still on");
+                return;
+            }
         } else {
             showStatus("Checking network DNS");
-            checks.execute(this::check);
+        }
+        scheduleCheck(0);
+    }
+
+    private Network[] underlying() {
+        return current == null ? new Network[0] : new Network[]{current};
+    }
+
+    private void setForwarding(boolean online) {
+        if (forwarding != online) {
+            forwarding = online;
+            if (tunnel != null) Mobile.setRoute(activeEpoch, online);
         }
     }
 
-    private void check() {
-        final long version;
+    private void cancelCheck() {
+        if (nextCheck != null) nextCheck.cancel(false);
+        nextCheck = null;
+        checkDue = Long.MAX_VALUE;
+    }
+
+    // Called with this service's monitor held. Link changes replace a delayed
+    // probe; cancelled checks cannot apply results for the previous network.
+    private void scheduleCheck(long delay) {
+        if (closed) return;
+        cancelCheck();
+        final long version = revision;
+        checkDue = SystemClock.elapsedRealtime() + delay;
+        nextCheck = checks.schedule(() -> check(version), delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void check(long version) {
+        final Network network;
         final String upstream;
+        final boolean bound;
         synchronized (this) {
-            if (closed || current == null || strictPrivateDns) return;
-            if (VpnService.prepare(this) != null) {
-                stopFiltering("VPN disconnected. Check Karma Firewall or Android VPN settings.");
-                return;
-            }
-            if (!networks.bindProcessToNetwork(current)) {
-                release();
-                showStatus("Waiting for network access");
-                return;
-            }
-            version = revision;
+            if (closed || version != revision || strictPrivateDns) return;
+            nextCheck = null;
+            checkDue = Long.MAX_VALUE;
+            checking = true;
+            alwaysOn = Build.VERSION.SDK_INT >= 29 && isAlwaysOn();
+            network = current;
             upstream = servers;
+            bound = network == null || networks.bindProcessToNetwork(network);
+            if (network != null) lastProbe = SystemClock.elapsedRealtime();
         }
+
         try {
             String initError = Mobile.init(getFilesDir().getAbsolutePath());
-            boolean healthy = initError == null && Mobile.healthy(upstream);
+            boolean healthy = network != null && bound && initError == null && Mobile.healthy(upstream);
             synchronized (this) {
                 if (closed || version != revision) return;
-                if (!healthy) {
-                    if (++failures >= 2 || tunnel == null) {
-                        release();
-                        showStatus(initError == null ? "Using network DNS. Portmaster will retry." : initError);
-                    }
-                    return;
+                if (initError != null) {
+                    release();
+                    showStatus(initError);
+                    scheduleCheck(RETRY_MS);
+                } else if (network == null) {
+                    setForwarding(false);
+                    if (tunnel == null) openTunnel();
+                    else if (active) showStatus("Offline · protection is still on");
+                } else if (healthy) {
+                    failures = 0;
+                    setForwarding(true);
+                    if (tunnel == null) openTunnel();
+                    else if (active) showStatus("DNS filtering and connection monitoring active");
+                    if (!closed) scheduleCheck(HEALTHY_CHECK_MS);
+                } else if (tunnel != null && ++failures == 1) {
+                    showStatus("Checking network DNS");
+                    scheduleCheck(CONFIRM_FAILURE_MS);
+                } else {
+                    release();
+                    showStatus("Using network DNS. Portmaster will retry.");
+                    scheduleCheck(RETRY_MS);
                 }
-                failures = 0;
-                if (tunnel == null) openTunnel();
             }
         } catch (Exception err) {
             Log.w("PortmasterLocal", "VPN setup failed", err);
             synchronized (this) {
                 if (!closed && version == revision) {
                     release();
-                    showStatus("Using network DNS. Portmaster will retry.");
+                    showStatus("Portmaster is retrying VPN setup");
+                    scheduleCheck(RETRY_MS);
                 }
             }
+        } finally {
+            synchronized (this) { checking = false; }
         }
     }
 
@@ -185,15 +282,16 @@ public final class DnsVpn extends VpnService {
         Builder builder = new Builder().setSession("Portmaster-Local").setMtu(1500)
             .addAddress("198.18.0.1", 32).addDnsServer("198.18.0.2").addRoute("0.0.0.0", 0)
             .addAddress("fd42:5d:95::1", 128).addDnsServer("fd42:5d:95::2").addRoute("::", 0)
-            .setBlocking(false).setUnderlyingNetworks(new Network[]{current});
+            .setBlocking(false).setUnderlyingNetworks(underlying());
         builder.addDisallowedApplication(getPackageName());
         tunnel = builder.establish();
         if (tunnel == null) {
+            remember(false);
             stopFiltering("VPN unavailable. Check Karma Firewall or Android VPN settings.");
             return;
         }
         ParcelFileDescriptor workerFd = tunnel.dup();
-        long epoch = Mobile.epoch();
+        long epoch = Mobile.openRoute(forwarding);
         activeEpoch = epoch;
         showStatus("Opening Android VPN");
         new Thread(() -> {
@@ -205,27 +303,39 @@ public final class DnsVpn extends VpnService {
                 synchronized (DnsVpn.this) {
                     if (!closed && activeEpoch == epoch) {
                         release();
-                        showStatus("Using network DNS. Portmaster will retry.");
+                        showStatus("Portmaster is reconnecting");
+                        scheduleCheck(CONFIRM_FAILURE_MS);
                     }
                 }
             }
         }, "portmaster-vpn").start();
     }
 
-    // Called from the native worker once its packet loop is initialized.
+    // These callbacks run on the native tunnel thread.
     @SuppressWarnings("unused")
     private synchronized void onTunnelReady(long epoch) {
         if (!closed && tunnel != null && activeEpoch == epoch) {
             active = true;
-            showStatus("DNS filtering and connection monitoring active");
+            if (current == null) showStatus("Offline · protection is still on");
+            else if (forwarding) showStatus("DNS filtering and connection monitoring active");
+            else showStatus("Checking network DNS");
         }
+    }
+
+    @SuppressWarnings("unused")
+    private synchronized void onDnsFailure(long epoch) {
+        if (closed || checking || !forwarding || activeEpoch != epoch) return;
+        long now = SystemClock.elapsedRealtime();
+        long delay = Math.max(0, lastProbe + FAILURE_PROBE_SPACING_MS - now);
+        if (now + delay < checkDue) scheduleCheck(delay);
     }
 
     private void release() {
         active = false;
+        forwarding = false;
+        if (activeEpoch != 0) Mobile.closeRoute(activeEpoch);
         activeEpoch = 0;
         if (tunnel == null) return;
-        Mobile.epoch();
         try {
             tunnel.close();
         } catch (IOException err) {
@@ -235,24 +345,18 @@ public final class DnsVpn extends VpnService {
         }
     }
 
-    private synchronized void stopFiltering(String reason) {
+    private void stopFiltering(String reason) {
         closed = true;
         revision++;
+        cancelCheck();
         release();
         status = reason;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
-    @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent != null && STOP.equals(intent.getAction())) {
-            stopFiltering("Protection off");
-            return START_NOT_STICKY;
-        }
-        return START_STICKY;
-    }
-
-    @Override public void onRevoke() {
+    @Override public synchronized void onRevoke() {
+        remember(false);
         stopFiltering("VPN disconnected. Check Karma Firewall or Android VPN settings.");
     }
 
@@ -261,11 +365,13 @@ public final class DnsVpn extends VpnService {
             if (!closed) status = "Protection off";
             closed = true;
             revision++;
+            cancelCheck();
             release();
         }
-        networks.unregisterNetworkCallback(callback);
+        if (registered) networks.unregisterNetworkCallback(callback);
         networks.bindProcessToNetwork(null);
         checks.shutdownNow();
+        alwaysOn = false;
         running = false;
         super.onDestroy();
     }

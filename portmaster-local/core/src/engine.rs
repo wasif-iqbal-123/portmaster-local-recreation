@@ -392,12 +392,26 @@ impl Engine {
         let _ = save_json(&self.data_dir.join("settings.json"), &settings);
     }
 
-    fn save_sources(&self) {
-        let sources = self.state.read().unwrap_or_else(|e| e.into_inner()).sources.clone();
-        let _ = save_json(
+    fn persist_sources(&self, sources: Vec<FilterSource>) -> Result<(), String> {
+        save_json(
             &self.data_dir.join("filters.json"),
             &FiltersConfig { sources },
-        );
+        )
+    }
+
+    fn edit_sources<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<FilterSource>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut sources = state.sources.clone();
+        let result = edit(&mut sources)?;
+        // Serialize disk writes with updates and publish only successful edits.
+        self.persist_sources(sources.clone())?;
+        state.sources = sources;
+        drop(state);
+        self.rebuild_index();
+        Ok(result)
     }
 
     fn save_rules(&self) {
@@ -483,68 +497,49 @@ impl Engine {
         if name.is_empty() {
             return Err("filter source name is required".to_string());
         }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let id = slug_id(name, &state.sources);
-        let source = FilterSource::new(id, name, url, format, category.trim());
-        state.sources.push(source.clone());
-        drop(state);
-        self.save_sources();
-        self.rebuild_index();
-        Ok(source)
+        self.edit_sources(|sources| {
+            let id = slug_id(name, sources);
+            let source = FilterSource::new(id, name, url, format, category.trim());
+            sources.push(source.clone());
+            Ok(source)
+        })
     }
 
     pub fn remove_source(&self, id: &str) -> Result<(), String> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let before = state.sources.len();
-        state.sources.retain(|source| source.id != id);
-        if state.sources.len() == before {
-            return Err("filter source not found".to_string());
-        }
-        drop(state);
+        self.edit_sources(|sources| {
+            let before = sources.len();
+            sources.retain(|source| source.id != id);
+            if sources.len() == before {
+                return Err("filter source not found".to_string());
+            }
+            Ok(())
+        })?;
         let _ = fs::remove_file(self.list_path(id));
-        self.save_sources();
-        self.rebuild_index();
         Ok(())
     }
 
     pub fn set_source_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let source = state
-                .sources
-                .iter_mut()
+        self.edit_sources(|sources| {
+            let source = sources.iter_mut()
                 .find(|source| source.id == id)
                 .ok_or_else(|| "filter source not found".to_string())?;
             source.enabled = enabled;
-        }
-        self.save_sources();
-        self.rebuild_index();
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn set_category_enabled(&self, category: &str, enabled: bool) -> Result<usize, String> {
-        let changed = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let matching = state
-                .sources
-                .iter()
-                .filter(|source| source.category == category)
-                .count();
+        self.edit_sources(|sources| {
+            let mut matching = 0;
+            for source in sources.iter_mut().filter(|source| source.category == category) {
+                source.enabled = enabled;
+                matching += 1;
+            }
             if matching == 0 {
                 return Err("filter category not found".to_string());
             }
-            for source in state
-                .sources
-                .iter_mut()
-                .filter(|source| source.category == category)
-            {
-                source.enabled = enabled;
-            }
-            matching
-        };
-        self.save_sources();
-        self.rebuild_index();
-        Ok(changed)
+            Ok(matching)
+        })
     }
 
     pub fn update_filters(self: &Arc<Self>, force: bool) -> Result<(), String> {
@@ -675,7 +670,7 @@ impl Engine {
                 state.update_completed = state.update_completed.saturating_add(1);
             }
         }
-        {
+        let saved = {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             // A download can outlast dashboard edits. Merge only fetch metadata.
             for updated in sources_now {
@@ -688,8 +683,11 @@ impl Engine {
             }
             state.update_current = String::new();
             state.update_completed = state.update_total;
+            self.persist_sources(state.sources.clone())
+        };
+        if let Err(err) = saved {
+            self.log("error", format!("Could not save filter update metadata: {err}"));
         }
-        self.save_sources();
         self.rebuild_index();
         if failed > 0 {
             self.next_update_allowed
@@ -1027,12 +1025,6 @@ impl Engine {
         *self.mobile_servers.write().unwrap_or_else(|e| e.into_inner()) = servers;
     }
 
-    pub fn start_mobile(self: &Arc<Self>) {
-        if !self.started.swap(true, Ordering::SeqCst) {
-            self.spawn_updater();
-        }
-    }
-
     /// Test that upstream resolution works before the OS DNS is changed. This
     /// is the deployment gate that prevents turning the machine's internet off.
     pub fn probe_upstream(&self) -> Result<String, String> {
@@ -1088,12 +1080,12 @@ impl Engine {
     }
 
     pub fn handle_query(&self, query: &[u8], source: Option<SocketAddr>, protocol: &str) -> Vec<u8> {
-        self.resolve_query(query, source, protocol, false).0
+        self.resolve_query(query, source, protocol, false, true).0
     }
 
     /// Returns the response and whether Portmaster blocked the query.
-    pub fn handle_mobile_query(&self, query: &[u8]) -> (Vec<u8>, bool) {
-        self.resolve_query(query, None, "vpn", true)
+    pub fn handle_mobile_query(&self, query: &[u8], upstream_ready: bool) -> (Vec<u8>, bool) {
+        self.resolve_query(query, None, "vpn", true, upstream_ready)
     }
 
     fn resolve_query(
@@ -1102,6 +1094,7 @@ impl Engine {
         source: Option<SocketAddr>,
         protocol: &str,
         honor_manual_block: bool,
+        upstream_ready: bool,
     ) -> (Vec<u8>, bool) {
         let Some(question) = parse_question(query) else {
             return (servfail_response(query), false);
@@ -1138,6 +1131,9 @@ impl Engine {
         if decision.action == Action::Block {
             self.note_block(&question.name, &decision.reason, app.as_ref());
             return (blocked_response(query, question.end, 3), true);
+        }
+        if !upstream_ready {
+            return (blocked_response(query, question.end, 2), false);
         }
         match self.forward(query) {
             Ok(response) => {
@@ -1402,6 +1398,21 @@ fn should_update(
 mod tests {
     use super::*;
     use crate::platform;
+
+    #[test]
+    fn filter_switch_is_unchanged_if_its_choice_cannot_be_saved() {
+        let dir = crate::test_dir().join("engine-filter-write-failure");
+        fs::create_dir_all(dir.join("filters.json")).unwrap();
+        let engine = Engine::load_from(dir.clone());
+        let before = engine.snapshot().sources.iter()
+            .find(|source| source.id == "AA-AD").unwrap().enabled;
+
+        assert!(engine.set_source_enabled("AA-AD", !before).is_err());
+        let after = engine.snapshot().sources.iter()
+            .find(|source| source.id == "AA-AD").unwrap().enabled;
+        assert_eq!(before, after);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn snapshot_reports_platform_capabilities() {

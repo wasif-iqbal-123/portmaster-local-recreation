@@ -12,16 +12,19 @@ use std::{
     fs::{self, File},
     io,
     os::fd::FromRawFd,
+    panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
-        atomic::{AtomicI64, AtomicU8, Ordering::SeqCst},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering::SeqCst},
+        Arc, LazyLock, Mutex, OnceLock,
     },
 };
+use tokio::sync::watch;
+use tunnel::{Event, Route};
 
 static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
 static INIT: Mutex<()> = Mutex::new(());
-static GENERATION: AtomicI64 = AtomicI64::new(0);
+static ROUTE: LazyLock<watch::Sender<Route>> = LazyLock::new(|| watch::channel(Route::default()).0);
 static UPDATE_REQUEST: AtomicU8 = AtomicU8::new(0);
 
 const OLD_DEFAULTS: &[&str] = &["AA-AD", "17-MAL", "17-PSH", "17-UNBREAK"];
@@ -144,15 +147,60 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_healthy(
     if engine.probe_upstream().is_err() {
         return 0;
     }
-    engine.start_mobile();
     service_updates(engine);
     engine.update_filters_if_due();
     1
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_portmaster_local_Mobile_epoch(_: JNIEnv, _: JClass) -> jlong {
-    GENERATION.fetch_add(1, SeqCst).wrapping_add(1)
+pub extern "system" fn Java_com_portmaster_local_Mobile_openRoute(
+    _: JNIEnv,
+    _: JClass,
+    online: jboolean,
+) -> jlong {
+    let mut epoch = 0;
+    ROUTE.send_modify(|route| {
+        epoch = route.generation.wrapping_add(1);
+        *route = Route {
+            generation: epoch,
+            online: online != 0,
+        };
+    });
+    epoch
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_setRoute(
+    _: JNIEnv,
+    _: JClass,
+    epoch: jlong,
+    online: jboolean,
+) {
+    ROUTE.send_if_modified(|route| {
+        if route.generation != epoch {
+            return false;
+        }
+        route.online = online != 0;
+        true
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_portmaster_local_Mobile_closeRoute(
+    _: JNIEnv,
+    _: JClass,
+    epoch: jlong,
+) {
+    ROUTE.send_if_modified(|route| {
+        if route.generation != epoch {
+            return false;
+        }
+        *route = Route {
+            generation: epoch.wrapping_add(1),
+            online: false,
+        };
+        true
+    });
 }
 
 #[no_mangle]
@@ -167,14 +215,16 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_serve(
     // ownership here. The original stays with VpnService.
     let file = unsafe { File::from_raw_fd(fd) };
     let Ok(engine) = engine() else { return 0 };
-    let result = tunnel::serve(
-        file,
-        engine.clone(),
-        || GENERATION.load(SeqCst) == epoch,
-        || {
-            let _ = env.call_method(&service, "onTunnelReady", "(J)V", &[JValue::Long(epoch)]);
-        },
-    );
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        tunnel::serve(file, engine.clone(), ROUTE.subscribe(), epoch, |event| {
+            let callback = match event {
+                Event::Ready => "onTunnelReady",
+                Event::DnsFailure => "onDnsFailure",
+            };
+            let _ = env.call_method(&service, callback, "(J)V", &[JValue::Long(epoch)]);
+        })
+    }))
+    .unwrap_or_else(|_| Err(io::Error::other("VPN worker stopped unexpectedly")));
     if let Err(err) = &result {
         engine.log_event("error", format!("Android VPN transport: {err}"));
     }
@@ -182,11 +232,17 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_serve(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_portmaster_local_Mobile_state(env: JNIEnv, _: JClass) -> jstring {
+pub extern "system" fn Java_com_portmaster_local_Mobile_state(
+    env: JNIEnv,
+    _: JClass,
+    can_download: jboolean,
+) -> jstring {
     let Ok(engine) = engine() else {
         return java_string(&env, "{}");
     };
-    service_updates(engine);
+    if can_download != 0 {
+        service_updates(engine);
+    }
     let snapshot = engine.snapshot();
     let state = json!({
         "sources": snapshot.sources,
@@ -213,9 +269,8 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_requestUpdate(
     env: JNIEnv,
     _: JClass,
 ) -> jstring {
-    let result = engine().map(|engine| {
+    let result = engine().map(|_| {
         UPDATE_REQUEST.store(2, SeqCst);
-        service_updates(engine);
     });
     java_error(&env, result)
 }
@@ -238,7 +293,6 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_setFilter(
         }
         if enabled != 0 {
             UPDATE_REQUEST.fetch_max(1, SeqCst);
-            service_updates(engine);
         }
         Ok(())
     })();
@@ -261,18 +315,6 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_setDomainBlocked(
             engine.remove_custom_domain(Action::Block, &domain)
         }
     })();
-    java_error(&env, result)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_portmaster_local_Mobile_updateLists(
-    env: JNIEnv,
-    _: JClass,
-) -> jstring {
-    let result = engine().map(|engine| {
-        UPDATE_REQUEST.store(2, SeqCst);
-        service_updates(engine);
-    });
     java_error(&env, result)
 }
 
@@ -332,9 +374,14 @@ mod tests {
             .add_custom_domain(Action::Block, "sub.example.org")
             .unwrap();
         let query = build_query("www.sub.example.org", 1, 0x9944).unwrap();
-        let (reply, blocked) = engine.handle_mobile_query(&query);
+        let (reply, blocked) = engine.handle_mobile_query(&query, false);
         assert!(blocked);
         assert_eq!(reply[3] & 15, 3);
+
+        let query = build_query("example.com", 1, 0x9945).unwrap();
+        let (reply, blocked) = engine.handle_mobile_query(&query, false);
+        assert!(!blocked);
+        assert_eq!(reply[3] & 15, 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }
