@@ -35,7 +35,7 @@ jar cf "$stage/classes.jar" -C "$stage/classes" .
 cp "$stage/dex/classes.dex" "$stage/"
 (cd "$stage" && zip -q -r raw.apk classes.dex lib)
 "$ANDROID_BUILD_TOOLS/zipalign" -f -P 16 4 "$stage/raw.apk" "$stage/aligned.apk"
-file="$out/Portmaster-Local_0.1.3_android.apk"
+file="$out/Portmaster-Local_0.1.4_android.apk"
 "$ANDROID_BUILD_TOOLS/apksigner" sign --v4-signing-enabled false --ks "$APK_KEYSTORE" --ks-key-alias "$APK_KEY_ALIAS" \
     --ks-pass "file:$APK_STORE_PASS_FILE" --out "$file" "$stage/aligned.apk"
 "$ANDROID_BUILD_TOOLS/apksigner" verify --verbose "$file"

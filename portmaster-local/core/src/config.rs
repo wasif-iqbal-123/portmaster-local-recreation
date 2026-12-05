@@ -151,6 +151,17 @@ impl Default for FiltersConfig {
     }
 }
 
+pub(crate) const FILTER_CATEGORY_ORDER: &[&str] = &[
+    "Ads & Trackers",
+    "Malware",
+    "Deception",
+    "Mixed Ads/Trackers/Malware",
+    "NSFW",
+    "Big Tech",
+    "Experiments",
+    "Unbreak Popular Websites",
+];
+
 pub fn default_sources() -> Vec<FilterSource> {
     // Portmaster's filter-list inventory, grouped into the same broad
     // categories used by the desktop client. Each entry is one downloadable

@@ -38,7 +38,6 @@ import org.json.JSONObject;
 import java.net.IDN;
 import java.text.DateFormat;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,9 +52,6 @@ public final class Dashboard extends Activity {
     private static final int CONNECTIONS = 0;
     private static final int FILTERS = 1;
     private static final int BLOCKED = 2;
-    private static final List<String> CATEGORY_ORDER = Arrays.asList(
-        "Ads & Trackers", "Mixed Ads/Trackers/Malware", "Malware", "Deception",
-        "NSFW", "Unbreak Popular Websites", "Big Tech", "Experiments");
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -72,7 +68,7 @@ public final class Dashboard extends Activity {
     private RowsAdapter connectionRows;
     private FilterGroupsAdapter filterRows;
     private RowsAdapter blockedRows;
-    private Button toggle, update;
+    private Button toggle, closeDashboard, update;
     private TextView status, stats, filterStatus;
     private ExpandableListView filterList;
     private EditText domain;
@@ -154,9 +150,15 @@ public final class Dashboard extends Activity {
         stats.setPadding(0, dp(4), 0, dp(4));
         toggle = button("Start protection");
         toggle.setOnClickListener(v -> changeVpn());
+        closeDashboard = button("Close dashboard");
+        closeDashboard.setContentDescription("Close dashboard and keep the VPN running");
+        closeDashboard.setOnClickListener(v -> finishAndRemoveTask());
+        LinearLayout controls = row();
+        controls.addView(toggle, new LinearLayout.LayoutParams(0, -2, 1));
+        controls.addView(closeDashboard, new LinearLayout.LayoutParams(0, -2, 1));
         card.addView(status);
         card.addView(stats);
-        card.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
+        card.addView(controls);
         TextView vpnNote = text("Android has one VPN slot. Pause Karma Firewall before starting Portmaster.", 12, subtle, false);
         vpnNote.setPadding(0, dp(5), 0, 0);
         card.addView(vpnNote);
@@ -395,6 +397,7 @@ public final class Dashboard extends Activity {
         status.setTextColor(DnsVpn.active ? accent : ink);
         toggle.setText(DnsVpn.alwaysOn ? "VPN settings" : DnsVpn.running ? "Stop protection" : "Start protection");
         toggle.setEnabled(!startPending || DnsVpn.running);
+        closeDashboard.setVisibility(DnsVpn.running ? View.VISIBLE : View.GONE);
     }
 
     private void fetch() {
@@ -452,8 +455,9 @@ public final class Dashboard extends Activity {
                 byCategory.computeIfAbsent(category, FilterGroup::new).lists.add(item);
             }
             groups.clear();
-            for (String category : CATEGORY_ORDER) {
-                FilterGroup group = byCategory.remove(category);
+            JSONArray order = state.getJSONArray("filter_category_order");
+            for (int i = 0; i < order.length(); i++) {
+                FilterGroup group = byCategory.remove(order.getString(i));
                 if (group != null) groups.add(group);
             }
             groups.addAll(byCategory.values());
@@ -630,14 +634,7 @@ public final class Dashboard extends Activity {
 
         FilterGroup(String id) { this.id = id; }
 
-        String title() {
-            switch (id) {
-                case "": return "Other Filters";
-                case "Mixed Ads/Trackers/Malware": return "Ads, Trackers & Malware";
-                case "Deception": return "Phishing & Fraud";
-                default: return id;
-            }
-        }
+        String title() { return id.isEmpty() ? "Other Filters" : id; }
     }
 
     private final class FilterGroupsAdapter extends BaseExpandableListAdapter {

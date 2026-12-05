@@ -8,7 +8,7 @@ A local DNS filter with automatic blocklist updates. Windows and Linux use the R
 | --- | --- | --- |
 | Windows 10/11 x64 | [Windows setup](dist/Portmaster-Local_0.1.1_x64-setup.exe?raw=1) | Quit the older app from its tray menu, install the update, then open the app as administrator and select **Apply on active interface**. |
 | PikaOS / Debian 13 amd64 | [Debian package](dist/Portmaster-Local_0.1.1_amd64.deb?raw=1) | Install with the command below. Open **Portmaster-Local** and select **Apply on active interface**. System-wide integration uses `systemd-resolved` and requires permission to change link DNS. |
-| Android 8.0 and newer | [Android 0.1.3 APK](dist/Portmaster-Local_0.1.3_android.apk?raw=1) | Install over your existing copy, pause Karma Firewall or any other active VPN, then tap **Start protection** once to enable protection and startup after reboot. Accept Android's VPN prompt if it appears. The APK includes ARM64, ARMv7, and x86-64. |
+| Android 8.0 and newer | [Android 0.1.4 APK](dist/Portmaster-Local_0.1.4_android.apk?raw=1) | Install over your existing copy, pause Karma Firewall or any other active VPN, then tap **Start protection** once to enable protection and startup after reboot. Accept Android's VPN prompt if it appears. The APK includes ARM64, ARMv7, and x86-64. |
 
 ```sh
 sudo apt install ./Portmaster-Local_0.1.1_amd64.deb
@@ -20,13 +20,15 @@ Before changing a desktop adapter, the app checks its UDP and TCP listeners on p
 
 ### Android filters and connections
 
-The small adult blocklist is enabled on new installs and upgrades from the standard 0.1.1 settings. **Filters** groups lists by purpose, including ads and trackers, malware, NSFW, and Unbreak Popular Websites. Use the group switch to turn all its lists on or off. Tap a group name to adjust individual lists and check their download status. Use **Blocked sites** to add a website address and block its domain and subdomains.
+The small adult blocklist is enabled on new installs and upgrades from the standard 0.1.1 settings. **Filters** uses the same eight categories and order as the Windows and Linux clients, based on Safing's filter catalog. Use the group switch to turn all its lists on or off. Tap a group name to adjust individual lists and check their download status. Use **Blocked sites** to add a website address and block its domain and subdomains.
 
 **Connections** lists TCP, UDP, and DNS activity routed through the local VPN, with bytes sent and received. Incoming entries are replies to this phone's connections. The app forwards traffic directly over the phone's connection and keeps its recent connection history in memory.
 
 Android gives each profile one VPN slot. Portmaster-Local and Karma Firewall use that same slot. If Android revokes Portmaster's VPN, the dashboard reports the disconnect. A custom Android Private DNS hostname pauses protection. Set Android Private DNS to **Automatic** or **Off** to resume. Apps with their own encrypted DNS can bypass domain rules.
 
-Protection stays on when both Wi-Fi and cellular data are off and when you swipe the app from Recents. When connectivity returns, Portmaster checks DNS and reconnects automatically. Sustained upstream failures cause it to release its VPN routes so the phone can use its network while Portmaster retries.
+Protection stays on when both Wi-Fi and cellular data are off. When connectivity returns, Portmaster checks DNS and reconnects automatically. Sustained upstream failures cause it to release its VPN routes so the phone can use its network while Portmaster retries.
+
+Some launchers, including the tested Vivo Funtouch launcher, force-stop the app when you swipe its Recents card. Tap **Close dashboard** to remove Portmaster from Recents while its VPN stays active.
 
 After a reboot, protection resumes once you first unlock the phone if you left it on. **Stop protection** also turns off startup after reboot. You can optionally have Android supervise the service with **Always-on VPN**. Leave **Block connections without VPN** off to allow connectivity during recovery.
 

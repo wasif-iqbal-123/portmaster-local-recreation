@@ -246,6 +246,7 @@ pub extern "system" fn Java_com_portmaster_local_Mobile_state(
     let snapshot = engine.snapshot();
     let state = json!({
         "sources": snapshot.sources,
+        "filter_category_order": snapshot.filter_category_order,
         "custom_blocks": snapshot.rules.custom_block,
         "domains": snapshot.domain_count,
         "blocked": snapshot.stats.blocked,

@@ -154,17 +154,6 @@ function renderLogs() {
     </li>`).join("");
 }
 
-const CATEGORY_ORDER = [
-  "Ads & Trackers",
-  "Malware",
-  "Deception",
-  "Mixed Ads/Trackers/Malware",
-  "NSFW",
-  "Big Tech",
-  "Experiments",
-  "Unbreak Popular Websites",
-];
-
 const CATEGORY_INFO = {
   "Ads & Trackers": "Tracking, advertising and analytics services.",
   "Malware": "Services used to attack devices through technical means.",
@@ -188,7 +177,7 @@ function renderSources() {
     if (!groups.has(source.category)) groups.set(source.category, []);
     groups.get(source.category).push(source);
   });
-  const categories = CATEGORY_ORDER.filter((category) => groups.has(category));
+  const categories = snapshot.filter_category_order.filter((category) => groups.has(category));
   groups.forEach((_sources, category) => {
     if (!categories.includes(category)) categories.push(category);
   });

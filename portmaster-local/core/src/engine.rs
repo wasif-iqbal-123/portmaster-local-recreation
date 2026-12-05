@@ -1,7 +1,7 @@
 use crate::browser::{self, DohPolicy};
 use crate::config::{
     data_dir, format_unix, now_iso, now_unix, Action, FilterSource, FiltersConfig, ListFormat,
-    Scope, Settings,
+    Scope, Settings, FILTER_CATEGORY_ORDER,
 };
 use crate::filter::{
     build_index, normalize_domain, parse_list, DomainIndex, DomainMatch, ParsedList,
@@ -71,6 +71,7 @@ pub struct PortConflict {
 pub struct Snapshot {
     pub settings: Settings,
     pub sources: Vec<FilterSource>,
+    pub filter_category_order: &'static [&'static str],
     pub rules: Rules,
     pub connections: Vec<Connection>,
     pub stats: Stats,
@@ -326,6 +327,7 @@ impl Engine {
         Snapshot {
             settings: state.settings.clone(),
             sources: state.sources.clone(),
+            filter_category_order: FILTER_CATEGORY_ORDER,
             rules: state.rules.clone(),
             connections: state.connections.clone(),
             stats: state.stats.clone(),
@@ -1540,7 +1542,12 @@ mod tests {
     fn default_sources_use_portmaster_categories_and_defaults() {
         let sources = crate::config::default_sources();
         assert_eq!(sources.len(), 39);
-        assert!(sources.iter().all(|source| !source.category.is_empty()));
+        assert!(sources
+            .iter()
+            .all(|source| FILTER_CATEGORY_ORDER.contains(&source.category.as_str())));
+        assert!(FILTER_CATEGORY_ORDER
+            .iter()
+            .all(|&category| sources.iter().any(|source| source.category == category)));
         assert!(sources.iter().any(|source| source.category == "NSFW"));
         assert_eq!(
             sources
