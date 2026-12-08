@@ -1,9 +1,12 @@
 use portmaster_core::browser::DohPolicy;
 use portmaster_core::config::{Action, ListFormat, Scope, Settings};
 use portmaster_core::engine::{Engine, Snapshot};
+use portmaster_core::filter::normalize_domain;
 use portmaster_core::firewall::FirewallRule;
 use portmaster_core::rules::AppRule;
 use portmaster_core::system;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -16,9 +19,63 @@ struct AppState {
     engine: Arc<Engine>,
 }
 
+#[derive(serde::Serialize)]
+struct DesktopSnapshot {
+    #[serde(flatten)]
+    core: Snapshot,
+    site_domains: BTreeMap<String, String>,
+}
+
+fn site_domain(host: &str) -> Option<String> {
+    let host = normalize_domain(host)?;
+    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    // Unknown suffixes can be private LAN namespaces. Keep the observed hostname.
+    if !psl::suffix(host.as_bytes()).is_some_and(|suffix| suffix.is_known()) {
+        return Some(host);
+    }
+    psl::domain_str(&host).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod site_domain_tests {
+    use super::site_domain;
+
+    #[test]
+    fn site_scope_respects_public_and_shared_hosting_suffixes() {
+        for (host, expected) in [
+            ("fanfiction.net", Some("fanfiction.net")),
+            ("WWW.FANFICTION.NET.", Some("fanfiction.net")),
+            ("m.fanfiction.net", Some("fanfiction.net")),
+            ("news.example.co.uk", Some("example.co.uk")),
+            ("www.publisher.github.io", Some("publisher.github.io")),
+            ("co.uk", None),
+            ("github.io", None),
+            ("printer.office.internal", Some("printer.office.internal")),
+            ("127.0.0.1", None),
+        ] {
+            assert_eq!(site_domain(host).as_deref(), expected, "{host}");
+        }
+    }
+}
+
 #[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> Snapshot {
-    state.engine.snapshot()
+fn get_snapshot(state: State<'_, AppState>) -> DesktopSnapshot {
+    let core = state.engine.snapshot();
+    let observed_hosts = core
+        .dns_activity
+        .iter()
+        .map(|entry| entry.domain())
+        .chain(
+            core.connections
+                .iter()
+                .filter_map(|c| c.recent_domain.as_deref()),
+        );
+    let site_domains = observed_hosts
+        .filter_map(|host| Some((host.to_owned(), site_domain(host)?)))
+        .collect();
+    DesktopSnapshot { core, site_domains }
 }
 
 #[tauri::command]
@@ -90,6 +147,13 @@ fn add_custom_domain(
     domain: String,
 ) -> Result<(), String> {
     state.engine.add_custom_domain(action, &domain)
+}
+
+#[tauri::command]
+fn block_site(state: State<'_, AppState>, host: String) -> Result<String, String> {
+    let domain = site_domain(&host).ok_or_else(|| "Enter a website domain.".to_string())?;
+    state.engine.add_custom_domain(Action::Block, &domain)?;
+    Ok(domain)
 }
 
 #[tauri::command]
@@ -336,6 +400,7 @@ pub fn run() {
             set_source_enabled,
             set_category_enabled,
             add_custom_domain,
+            block_site,
             remove_custom_domain,
             add_app_rule,
             remove_app_rule,

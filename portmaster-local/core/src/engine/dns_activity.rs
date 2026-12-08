@@ -20,6 +20,12 @@ pub struct DnsActivity {
     addresses: Vec<(IpAddr, Instant)>,
 }
 
+impl DnsActivity {
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DnsHistory(VecDeque<DnsActivity>);
 

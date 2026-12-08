@@ -160,15 +160,18 @@ function renderSiteActivity() {
 }
 
 function domainControl(host, blocked) {
-  let parent = host;
+  const site = snapshot.site_domains[host];
+  if (!site) return esc(host);
+  let parent = site;
   while (!blocked.has(parent) && parent.includes(".")) parent = parent.slice(parent.indexOf(".") + 1);
-  if (blocked.has(parent) && parent !== host) {
+  if (blocked.has(parent) && parent !== site) {
     return `${esc(host)} <small>Blocked by ${esc(parent)}</small>`;
   }
-  const unblock = blocked.has(host);
+  const unblock = blocked.has(site);
   const action = unblock ? "Unblock" : "Block";
-  return `<button class="domain-action" data-site-block="${esc(host)}" data-unblock="${unblock}"
-    aria-label="${action} ${esc(host)}"><span>${esc(host)}</span><small>${action}</small></button>`;
+  const label = site === host ? `${action} site` : `${action} ${site}`;
+  return `<button class="domain-action" data-site-block="${esc(unblock ? site : host)}" data-unblock="${unblock}"
+    aria-label="${esc(host)} · ${action} site ${esc(site)}"><span>${esc(host)}</span><small>${esc(label)}</small></button>`;
 }
 
 function siteHostname(input) {
@@ -192,9 +195,13 @@ async function setSiteBlock(domain, block) {
   if (savingSiteRule) return false;
   savingSiteRule = true;
   try {
-    if (block) await invoke("add_custom_domain", { action: "block", domain });
-    else await invoke("remove_custom_domain", { action: "block", domain });
-    showSiteStatus(block ? `Saved block for ${domain} and its subdomains.` : `Removed the manual block for ${domain}.`);
+    if (block) {
+      const site = await invoke("block_site", { host: domain });
+      showSiteStatus(`Blocked ${site} and its subdomains.`);
+    } else {
+      await invoke("remove_custom_domain", { action: "block", domain });
+      showSiteStatus(`Removed the manual block for ${domain}.`);
+    }
     await refresh();
     return true;
   } catch (err) {

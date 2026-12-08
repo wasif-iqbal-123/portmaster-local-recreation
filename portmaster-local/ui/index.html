@@ -40,7 +40,7 @@
   <main>
     <section id="tab-overview" class="panel">
       <h2>Live domains</h2>
-      <p class="muted">Click a domain to block it across apps. App names appear when a connection matches the domain’s DNS answer.</p>
+      <p class="muted">Click <b>Block</b> beside a domain to block the whole site across apps, including its subdomains.</p>
       <p id="live-dns-status" class="small"></p>
       <p id="site-status" class="small" role="status"></p>
       <div class="table-wrap site-history">
@@ -53,7 +53,7 @@
         <label>Domain or website URL<input name="website" placeholder="example.com" spellcheck="false" required></label>
         <button type="submit">Block site</button>
       </form>
-      <p class="small muted">A block covers the domain and its subdomains. Cached DNS and open connections can continue until they expire.</p>
+      <p class="small muted">Cached DNS and open connections can continue until they expire.</p>
       <div id="blocked-sites" class="chips"></div>
       <div class="row-actions"><button id="clear-dns-activity" class="quiet">Clear website history</button></div>
       <details id="socket-details">

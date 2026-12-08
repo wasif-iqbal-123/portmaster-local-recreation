@@ -1,6 +1,6 @@
 [package]
 name = "portmaster-local"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Portmaster-Local desktop shell"
 
@@ -20,3 +20,4 @@ tauri = { version = "2.12.5", default-features = false, features = ["wry", "comm
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 portmaster-core = { path = "../core" }
+psl = "2.1"
