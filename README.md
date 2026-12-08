@@ -6,19 +6,19 @@ A local DNS filter with automatic blocklist updates. Windows and Linux use the R
 
 | Platform | Installer | Enable filtering |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Windows setup](dist/Portmaster-Local_0.1.2_x64-setup.exe?raw=1) | Quit the older app from its tray menu, install the update, then open the app as administrator and select **Apply on active interface**. |
-| PikaOS / Debian 13 amd64 | [Debian package](dist/Portmaster-Local_0.1.2_amd64.deb?raw=1) | Install with the command below. Open **Portmaster-Local** and select **Apply on active interface**. System-wide integration uses `systemd-resolved` and requires permission to change link DNS. |
+| Windows 10/11 x64 | [Windows setup](dist/Portmaster-Local_0.1.3_x64-setup.exe?raw=1) | Quit the older app from its tray menu, install the update, then open the app as administrator and select **Apply on active interface**. |
+| PikaOS / Debian 13 amd64 | [Debian package](dist/Portmaster-Local_0.1.3_amd64.deb?raw=1) | Install with the command below. Open **Portmaster-Local** and select **Apply on active interface**. System-wide integration uses `systemd-resolved` and requires permission to change link DNS. |
 | Android 8.0 and newer | [Android 0.1.5 APK](dist/Portmaster-Local_0.1.5_android.apk?raw=1) | Install over your existing copy, pause Karma Firewall or any other active VPN, then tap **Start protection** once to enable protection and startup after reboot. Accept Android's VPN prompt if it appears. The APK includes ARM64, ARMv7, and x86-64. |
 
 ```sh
-sudo apt install ./Portmaster-Local_0.1.2_amd64.deb
+sudo apt install ./Portmaster-Local_0.1.3_amd64.deb
 ```
 
 ### Desktop website activity and blocking
 
-Open **Overview → Website activity** on Windows or Linux. Use **Block site** beside a recent domain or paste a website URL into the form. A manual block applies to that hostname and its subdomains and takes priority over allow lists and per-app DNS rules. Remove the rule with **Unblock** or the × beside the saved domain.
+Open **Overview → Live domains** on Windows or Linux. Click a domain name to block it across apps or paste a website URL into the form. A manual block applies to that hostname and its subdomains and takes priority over allow lists and per-app DNS rules. Remove the rule with **Unblock** or the × beside the saved domain.
 
-Website activity shows DNS queries that reach Portmaster and stays in memory. Browsers must use the system DNS for their requests to appear and be filtered. An existing connection or cached DNS entry can continue until it expires. **Live connections** shows a recent hostname match when the app has seen a single domain for the remote IP. Browsers and other apps can share the same IPs.
+Website activity shows DNS queries that reach Portmaster and stays in memory. Browsers must use the system DNS for their requests to appear and be filtered. An existing connection or cached DNS entry can continue until it expires. **All network connections** includes raw sockets and clickable hostname matches while the DNS answer is valid. Browsers and other apps can share the same IPs.
 
 ### DNS recovery
 

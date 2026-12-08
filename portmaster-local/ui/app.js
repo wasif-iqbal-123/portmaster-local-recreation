@@ -125,36 +125,50 @@ function render() {
 
 function renderSiteActivity() {
   const blocked = new Set(snapshot.rules.custom_block);
+  const dnsStatus = $("live-dns-status");
+  const receiving = snapshot.dns_running && snapshot.system_dns_state && !snapshot.system_dns_error;
+  dnsStatus.textContent = receiving ? "" : snapshot.system_dns_error ||
+    "For system-wide activity, open Settings and choose Apply on active interface.";
+  dnsStatus.classList.toggle("is-warn", !receiving);
   const saved = [...blocked].sort().map((domain) => ruleChip("block", domain)).join("");
   if (saved !== renderedSiteBlocks) {
     $("blocked-sites").innerHTML = saved;
     renderedSiteBlocks = saved;
   }
+  const liveApps = new Map();
+  for (const c of snapshot.connections) {
+    if (!c.recent_domain || !c.remote_port || !c.pid || c.state === "TIME_WAIT") continue;
+    if (!liveApps.has(c.recent_domain)) liveApps.set(c.recent_domain, new Set());
+    liveApps.get(c.recent_domain).add(c.process);
+  }
   const history = snapshot.dns_activity.map((site) => {
-    const domain = esc(site.domain);
-    let parent = site.domain;
-    while (!blocked.has(parent) && parent.includes(".")) parent = parent.slice(parent.indexOf(".") + 1);
-    let control;
-    if (blocked.has(parent) && parent !== site.domain) {
-      control = '<span class="small">Blocked by ' + esc(parent) + '</span>';
-    } else {
-      const unblock = blocked.has(site.domain);
-      control = `<button class="quiet" data-site-block="${domain}" data-unblock="${unblock}"
-        aria-label="${unblock ? "Unblock" : "Block"} ${domain}">${unblock ? "Unblock" : "Block site"}</button>`;
-    }
+    const apps = liveApps.get(site.domain);
+    const app = apps ? [...apps].sort().join(", ") : site.client ? `DNS client · ${site.client}` : "—";
+    const activity = apps ? `Socket match · DNS ${site.result.toLowerCase()}` : `DNS ${site.result.toLowerCase()}`;
     return `<tr>
-      <td>${domain}</td>
-      <td>${esc(site.client || "—")}</td>
-      <td class="small">${esc(site.timestamp)}</td>
-      <td>${esc(site.result)}</td>
-      <td>${control}</td>
+      <td>${domainControl(site.domain, blocked)}</td>
+      <td>${esc(app)}</td>
+      <td>${esc(activity)}</td>
+      <td class="small" title="${esc(site.timestamp)}">${esc(new Date(site.timestamp).toLocaleTimeString())}</td>
     </tr>`;
   }).join("");
   if (history !== renderedSiteHistory) {
-    $("dns-activity-body").innerHTML = history ||
-      '<tr><td colspan="5" class="small">No website DNS lookups yet.</td></tr>';
+    $("live-domains").innerHTML = history ||
+      '<tr><td colspan="4" class="small">Waiting for apps to make DNS lookups through Portmaster.</td></tr>';
     renderedSiteHistory = history;
   }
+}
+
+function domainControl(host, blocked) {
+  let parent = host;
+  while (!blocked.has(parent) && parent.includes(".")) parent = parent.slice(parent.indexOf(".") + 1);
+  if (blocked.has(parent) && parent !== host) {
+    return `${esc(host)} <small>Blocked by ${esc(parent)}</small>`;
+  }
+  const unblock = blocked.has(host);
+  const action = unblock ? "Unblock" : "Block";
+  return `<button class="domain-action" data-site-block="${esc(host)}" data-unblock="${unblock}"
+    aria-label="${action} ${esc(host)}"><span>${esc(host)}</span><small>${action}</small></button>`;
 }
 
 function siteHostname(input) {
@@ -192,6 +206,8 @@ async function setSiteBlock(domain, block) {
 }
 
 function renderConnections() {
+  if (!$("socket-details").open) return;
+  const blocked = new Set(snapshot.rules.custom_block);
   const rows = snapshot.connections.slice(0, 200);
   const body = $("connections-body");
   if (!rows.length) {
@@ -202,12 +218,12 @@ function renderConnections() {
   }
   body.innerHTML = rows.map((c) => `
     <tr>
+      <td>${c.recent_domain ? domainControl(c.recent_domain, blocked) : esc(c.remote_addr || "—")}</td>
       <td>${esc(c.process)}</td>
       <td>${esc(c.pid)}</td>
       <td>${esc(c.protocol)}</td>
       <td>${esc(c.local_addr)}:${esc(c.local_port)}</td>
       <td>${esc(c.remote_addr)}:${esc(c.remote_port)}</td>
-      <td>${esc(c.recent_domain || "—")}</td>
       <td>${esc(c.state)}</td>
       <td class="small">${fmtBytes(c.bytes_out)} / ${fmtBytes(c.bytes_in)}</td>
     </tr>`).join("");
@@ -456,7 +472,8 @@ function bindEvents() {
     }
     if (await setSiteBlock(domain, true) && input.value === original) input.value = "";
   });
-  $("dns-activity-body").addEventListener("click", (event) => {
+  $("socket-details").addEventListener("toggle", () => { if (snapshot) renderConnections(); });
+  $("tab-overview").addEventListener("click", (event) => {
     const button = event.target.closest("button[data-site-block]");
     if (button) setSiteBlock(button.dataset.siteBlock, button.dataset.unblock !== "true");
   });

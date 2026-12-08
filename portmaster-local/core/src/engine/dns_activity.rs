@@ -1,13 +1,14 @@
 use crate::{config::now_iso, monitor::Connection};
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     time::{Duration, Instant},
 };
 
 const HISTORY_LIMIT: usize = 200;
-const MATCH_WINDOW: Duration = Duration::from_secs(60);
+const MAX_ADDRESS_TTL: u32 = 3600;
+const MAX_ADDRESSES: usize = 64;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DnsActivity {
@@ -16,9 +17,7 @@ pub struct DnsActivity {
     timestamp: String,
     result: &'static str,
     #[serde(skip)]
-    observed: Instant,
-    #[serde(skip)]
-    addresses: Vec<IpAddr>,
+    addresses: Vec<(IpAddr, Instant)>,
 }
 
 #[derive(Default)]
@@ -30,29 +29,41 @@ impl DnsHistory {
         domain: String,
         client: Option<String>,
         result: &'static str,
-        addresses: Vec<IpAddr>,
+        addresses: Vec<(IpAddr, u32)>,
     ) {
+        let now = Instant::now();
+        // Keep A and AAAA answers together when parallel lookups finish in
+        // either order. A repeated lookup should consume only one history row.
+        let mut cached = self.0.iter().position(|row| row.domain == domain)
+            .and_then(|i| self.0.remove(i))
+            .map(|row| row.addresses)
+            .unwrap_or_default();
+        cached.retain(|(_, until)| *until > now);
+        for (ip, ttl) in addresses.into_iter().take(MAX_ADDRESSES) {
+            cached.retain(|(old, _)| *old != ip);
+            if ttl > 0 {
+                cached.push((ip, now + Duration::from_secs(ttl.min(MAX_ADDRESS_TTL).into())));
+            }
+        }
+        if cached.len() > MAX_ADDRESSES {
+            cached.drain(..cached.len() - MAX_ADDRESSES);
+        }
         self.0.push_front(DnsActivity {
             domain,
             client,
             timestamp: now_iso(),
             result,
-            observed: Instant::now(),
-            addresses,
+            addresses: cached,
         });
         self.0.truncate(HISTORY_LIMIT);
     }
 
     pub(super) fn snapshot(&self, connections: &mut [Connection]) -> Vec<DnsActivity> {
         let mut matches = HashMap::new();
-        let mut seen = HashSet::new();
-        let mut sites = Vec::new();
+        let now = Instant::now();
         for event in &self.0 {
-            if seen.insert(event.domain.as_str()) {
-                sites.push(event.clone());
-            }
-            if event.observed.elapsed() <= MATCH_WINDOW {
-                for address in &event.addresses {
+            for (address, until) in &event.addresses {
+                if now < *until {
                     let name = Some(event.domain.as_str());
                     let candidate = matches.entry(address.to_canonical()).or_insert(name);
                     if *candidate != name {
@@ -68,7 +79,7 @@ impl DnsHistory {
                 .and_then(|ip| matches.get(&ip.to_canonical()).copied().flatten())
                 .map(str::to_owned);
         }
-        sites
+        self.0.iter().cloned().collect()
     }
 
     pub(super) fn clear(&mut self) {
@@ -89,18 +100,20 @@ mod tests {
             "process": "brave", "path": "", "state": "ESTABLISHED"
         }])).unwrap();
         let address = "192.0.2.2".parse().unwrap();
-        history.record("site.test".into(), None, "Allowed", vec![address]);
+        history.record("site.test".into(), None, "Allowed", vec![(address, 120)]);
         history.record("site.test".into(), None, "Allowed", Vec::new());
         let sites = history.snapshot(&mut connections);
         assert_eq!(sites.len(), 1);
         assert_eq!(connections[0].recent_domain.as_deref(), Some("site.test"));
 
-        history.record("another.test".into(), None, "Allowed", vec![address]);
+        history.record("another.test".into(), None, "Allowed", vec![(address, 120)]);
         history.snapshot(&mut connections);
         assert_eq!(connections[0].recent_domain, None);
 
         for event in &mut history.0 {
-            event.observed -= MATCH_WINDOW + Duration::from_secs(1);
+            for (_, until) in &mut event.addresses {
+                *until = Instant::now();
+            }
         }
         history.snapshot(&mut connections);
         assert_eq!(connections[0].recent_domain, None);

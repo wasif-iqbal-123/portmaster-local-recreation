@@ -160,7 +160,11 @@ td.small { color: var(--muted); font-size: 12px; }
 .site-history { max-height: 360px; }
 .site-history th { position: sticky; top: 0; background: var(--panel); }
 .site-history td:first-child { overflow-wrap: anywhere; min-width: 140px; }
-.site-history button { white-space: nowrap; }
+.domain-action { display: inline-flex; align-items: center; gap: 8px; text-align: left; color: var(--accent); overflow-wrap: anywhere; }
+.domain-action small { color: var(--muted); }
+#socket-details { margin-top: 18px; }
+#socket-details summary { cursor: pointer; }
+#live-dns-status:empty { display: none; }
 #site-status:empty { display: none; }
 
 label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }

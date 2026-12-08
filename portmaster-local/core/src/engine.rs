@@ -1109,7 +1109,7 @@ impl Engine {
                 }
             };
             let addresses = if result == "Allowed" {
-                answer_ips(&response)
+                crate::resolver::answer_ips_with_ttl(&response)
             } else {
                 Vec::new()
             };

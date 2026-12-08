@@ -114,6 +114,10 @@ fn skip_name(msg: &[u8], mut offset: usize) -> Option<usize> {
 
 /// Parse A/AAAA answer addresses from a DNS response.
 pub fn answer_ips(msg: &[u8]) -> Vec<IpAddr> {
+    answer_ips_with_ttl(msg).into_iter().map(|(ip, _)| ip).collect()
+}
+
+pub fn answer_ips_with_ttl(msg: &[u8]) -> Vec<(IpAddr, u32)> {
     let mut result = Vec::new();
     let Some(qd) = read_u16(msg, 4) else {
         return result;
@@ -144,7 +148,7 @@ pub fn answer_ips(msg: &[u8]) -> Vec<IpAddr> {
             Some(value) => value,
             None => return result,
         };
-        // Skip class (2), ttl (4), rdlength (2).
+        let ttl = u32::from_be_bytes(msg[offset + 4..offset + 8].try_into().unwrap());
         let rdlength = match read_u16(msg, offset + 8) {
             Some(value) => value as usize,
             None => return result,
@@ -155,13 +159,13 @@ pub fn answer_ips(msg: &[u8]) -> Vec<IpAddr> {
         }
         if rtype == 1 && rdlength == 4 {
             let octets = &msg[rdata_start..rdata_start + 4];
-            result.push(IpAddr::V4(Ipv4Addr::new(
+            result.push((IpAddr::V4(Ipv4Addr::new(
                 octets[0], octets[1], octets[2], octets[3],
-            )));
+            )), ttl));
         } else if rtype == 28 && rdlength == 16 {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&msg[rdata_start..rdata_start + 16]);
-            result.push(IpAddr::V6(Ipv6Addr::from(octets)));
+            result.push((IpAddr::V6(Ipv6Addr::from(octets)), ttl));
         }
         offset = rdata_start + rdlength;
     }

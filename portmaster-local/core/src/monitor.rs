@@ -43,14 +43,14 @@ pub fn snapshot() -> Vec<Connection> {
 mod windows_impl {
     use super::{Connection, ProcessInfo};
     use std::ffi::c_void;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, GetPerTcpConnectionEStats,
         SetPerTcpConnectionEStats, TCP_ESTATS_DATA_RW_v0, TCP_ESTATS_DATA_ROD_v0,
         TCP_TABLE_OWNER_PID_ALL, TcpConnectionEstatsData, UDP_TABLE_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCPROW_LH,
+        MIB_TCPROW_OWNER_PID, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_LH,
         MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
     };
     use windows::Win32::System::Threading::{
@@ -59,15 +59,16 @@ mod windows_impl {
     };
 
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
 
-    fn tcp_table() -> Result<Vec<MIB_TCPROW_OWNER_PID>, String> {
+    fn tcp_table(family: u32) -> Result<Vec<u64>, String> {
         let mut size: u32 = 0;
         let rc = unsafe {
             GetExtendedTcpTable(
                 None,
                 &mut size,
                 false,
-                AF_INET,
+                family,
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             )
@@ -83,7 +84,7 @@ mod windows_impl {
                 Some(buffer.as_mut_ptr() as *mut c_void),
                 &mut actual,
                 false,
-                AF_INET,
+                family,
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             )
@@ -91,13 +92,19 @@ mod windows_impl {
         if rc != 0 {
             return Err(format!("GetExtendedTcpTable failed: {rc}"));
         }
-        let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-        let count = table.dwNumEntries as usize;
-        let mut rows = Vec::with_capacity(count);
-        for index in 0..count {
-            rows.push(unsafe { *table.table.as_ptr().add(index) });
+        Ok(buffer)
+    }
+
+    // Both OWNER_PID table layouts start with a DWORD count and have DWORD-aligned
+    // integer-only rows. The caller supplies the row type for the requested family.
+    unsafe fn tcp_rows<T>(buffer: &[u64]) -> &[T] {
+        let count = buffer[0] as u32 as usize;
+        let offset = std::mem::size_of::<u32>();
+        if count > (std::mem::size_of_val(buffer) - offset) / std::mem::size_of::<T>() {
+            return &[];
         }
-        Ok(rows)
+        let start = buffer.as_ptr().cast::<u8>().add(offset).cast::<T>();
+        std::slice::from_raw_parts(start, count)
     }
 
     fn udp_table() -> Result<Vec<MIB_UDPROW_OWNER_PID>, String> {
@@ -235,15 +242,15 @@ mod windows_impl {
 
     pub fn snapshot() -> Vec<Connection> {
         let mut connections = Vec::new();
-        if let Ok(rows) = tcp_table() {
-            for row in rows {
+        if let Ok(table) = tcp_table(AF_INET) {
+            for row in unsafe { tcp_rows::<MIB_TCPROW_OWNER_PID>(&table) } {
                 let state = tcp_state(row.dwState);
                 let remote_port = network_port(row.dwRemotePort);
                 if state == "LISTEN" || remote_port == 0 {
                     continue;
                 }
                 let process = process_for_pid(row.dwOwningPid);
-                let (bytes_out, bytes_in) = tcp_bytes(&row).unwrap_or((0, 0));
+                let (bytes_out, bytes_in) = tcp_bytes(row).unwrap_or((0, 0));
                 connections.push(Connection {
                     protocol: "tcp".to_string(),
                     local_addr: network_ip(row.dwLocalAddr).to_string(),
@@ -257,6 +264,29 @@ mod windows_impl {
                     state: state.to_string(),
                     bytes_out: Some(bytes_out),
                     bytes_in: Some(bytes_in),
+                });
+            }
+        }
+        if let Ok(table) = tcp_table(AF_INET6) {
+            for row in unsafe { tcp_rows::<MIB_TCP6ROW_OWNER_PID>(&table) } {
+                let remote_port = network_port(row.dwRemotePort);
+                if remote_port == 0 || row.dwState == 2 {
+                    continue;
+                }
+                let process = process_for_pid(row.dwOwningPid);
+                connections.push(Connection {
+                    protocol: "tcp".into(),
+                    local_addr: Ipv6Addr::from(row.ucLocalAddr).to_string(),
+                    local_port: network_port(row.dwLocalPort),
+                    remote_addr: Ipv6Addr::from(row.ucRemoteAddr).to_string(),
+                    remote_port,
+                    recent_domain: None,
+                    pid: process.pid,
+                    process: process.name,
+                    path: process.path,
+                    state: tcp_state(row.dwState).into(),
+                    bytes_out: None,
+                    bytes_in: None,
                 });
             }
         }
@@ -297,16 +327,23 @@ mod linux_impl {
     use super::{Connection, ProcessInfo};
     use std::collections::HashMap;
     use std::fs;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    fn parse_ipv4_hex(value: &str) -> Option<Ipv4Addr> {
-        let raw = u32::from_str_radix(value, 16).ok()?;
-        Some(Ipv4Addr::from(raw.to_le_bytes()))
-    }
-
-    fn parse_endpoint(value: &str) -> Option<(Ipv4Addr, u16)> {
+    fn parse_endpoint(value: &str) -> Option<(IpAddr, u16)> {
         let (addr, port) = value.split_once(':')?;
-        Some((parse_ipv4_hex(addr)?, u16::from_str_radix(port, 16).ok()?))
+        let word = |digits| u32::from_str_radix(digits, 16).ok().map(u32::to_ne_bytes);
+        let ip = match addr.len() {
+            8 => IpAddr::V4(Ipv4Addr::from(word(addr)?)),
+            32 => {
+                let mut bytes = [0; 16];
+                for (i, out) in bytes.chunks_exact_mut(4).enumerate() {
+                    out.copy_from_slice(&word(addr.get(i * 8..i * 8 + 8)?)?);
+                }
+                IpAddr::V6(Ipv6Addr::from(bytes))
+            }
+            _ => return None,
+        };
+        Some((ip, u16::from_str_radix(port, 16).ok()?))
     }
 
     fn state_name(code: &str) -> &'static str {
@@ -425,6 +462,8 @@ mod linux_impl {
         let inode_map = socket_inode_to_pid();
         let mut connections = parse_table("/proc/net/tcp", "tcp", &inode_map);
         connections.extend(parse_table("/proc/net/udp", "udp", &inode_map));
+        connections.extend(parse_table("/proc/net/tcp6", "tcp", &inode_map));
+        connections.extend(parse_table("/proc/net/udp6", "udp", &inode_map));
         connections.sort_by(|a, b| {
             b.pid
                 .cmp(&a.pid)
