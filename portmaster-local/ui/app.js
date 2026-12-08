@@ -6,6 +6,9 @@ let snapshot = null;
 let activeTab = "overview";
 let settingsDirty = false;
 let settingsLoaded = false;
+let renderedSiteHistory = null;
+let renderedSiteBlocks = null;
+let savingSiteRule = false;
 
 function esc(value) {
   return String(value ?? "")
@@ -110,6 +113,7 @@ function render() {
     detail.textContent = conflictSummary();
   }
 
+  renderSiteActivity();
   renderConnections();
   renderLogs();
   renderSources();
@@ -119,13 +123,81 @@ function render() {
   $("data-dir").textContent = snapshot.data_dir;
 }
 
+function renderSiteActivity() {
+  const blocked = new Set(snapshot.rules.custom_block);
+  const saved = [...blocked].sort().map((domain) => ruleChip("block", domain)).join("");
+  if (saved !== renderedSiteBlocks) {
+    $("blocked-sites").innerHTML = saved;
+    renderedSiteBlocks = saved;
+  }
+  const history = snapshot.dns_activity.map((site) => {
+    const domain = esc(site.domain);
+    let parent = site.domain;
+    while (!blocked.has(parent) && parent.includes(".")) parent = parent.slice(parent.indexOf(".") + 1);
+    let control;
+    if (blocked.has(parent) && parent !== site.domain) {
+      control = '<span class="small">Blocked by ' + esc(parent) + '</span>';
+    } else {
+      const unblock = blocked.has(site.domain);
+      control = `<button class="quiet" data-site-block="${domain}" data-unblock="${unblock}"
+        aria-label="${unblock ? "Unblock" : "Block"} ${domain}">${unblock ? "Unblock" : "Block site"}</button>`;
+    }
+    return `<tr>
+      <td>${domain}</td>
+      <td>${esc(site.client || "—")}</td>
+      <td class="small">${esc(site.timestamp)}</td>
+      <td>${esc(site.result)}</td>
+      <td>${control}</td>
+    </tr>`;
+  }).join("");
+  if (history !== renderedSiteHistory) {
+    $("dns-activity-body").innerHTML = history ||
+      '<tr><td colspan="5" class="small">No website DNS lookups yet.</td></tr>';
+    renderedSiteHistory = history;
+  }
+}
+
+function siteHostname(input) {
+  const value = input.trim();
+  const url = new URL(value.includes("://") ? value : `https://${value}`);
+  const host = url.hostname.replace(/\.$/, "");
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      !host.includes(".") || /^[0-9.]+$/.test(host)) {
+    throw new Error("Enter a website domain or an HTTP(S) URL.");
+  }
+  return host;
+}
+
+function showSiteStatus(message, error = false) {
+  const status = $("site-status");
+  status.textContent = message;
+  status.classList.toggle("is-error", error);
+}
+
+async function setSiteBlock(domain, block) {
+  if (savingSiteRule) return false;
+  savingSiteRule = true;
+  try {
+    if (block) await invoke("add_custom_domain", { action: "block", domain });
+    else await invoke("remove_custom_domain", { action: "block", domain });
+    showSiteStatus(block ? `Saved block for ${domain} and its subdomains.` : `Removed the manual block for ${domain}.`);
+    await refresh();
+    return true;
+  } catch (err) {
+    showSiteStatus(String(err), true);
+    return false;
+  } finally {
+    savingSiteRule = false;
+  }
+}
+
 function renderConnections() {
   const rows = snapshot.connections.slice(0, 200);
   const body = $("connections-body");
   if (!rows.length) {
     body.innerHTML = snapshot.connection_monitor_supported === false
-      ? '<tr><td colspan="7" class="small">Connection monitoring is unavailable on this platform.</td></tr>'
-      : '<tr><td colspan="7" class="small">No connections observed.</td></tr>';
+      ? '<tr><td colspan="8" class="small">Connection monitoring is unavailable on this platform.</td></tr>'
+      : '<tr><td colspan="8" class="small">No connections observed.</td></tr>';
     return;
   }
   body.innerHTML = rows.map((c) => `
@@ -135,6 +207,7 @@ function renderConnections() {
       <td>${esc(c.protocol)}</td>
       <td>${esc(c.local_addr)}:${esc(c.local_port)}</td>
       <td>${esc(c.remote_addr)}:${esc(c.remote_port)}</td>
+      <td>${esc(c.recent_domain || "—")}</td>
       <td>${esc(c.state)}</td>
       <td class="small">${fmtBytes(c.bytes_out)} / ${fmtBytes(c.bytes_in)}</td>
     </tr>`).join("");
@@ -229,7 +302,7 @@ function renderSources() {
 
 function ruleChip(action, domain) {
   return `<span class="chip">${esc(domain)}
-    <button data-custom-action="${esc(action)}" data-custom-domain="${esc(domain)}" title="Remove">×</button>
+    <button data-custom-action="${esc(action)}" data-custom-domain="${esc(domain)}" title="Remove ${esc(action)} rule for ${esc(domain)}" aria-label="Remove ${esc(action)} rule for ${esc(domain)}">×</button>
   </span>`;
 }
 
@@ -369,6 +442,28 @@ function bindEvents() {
   $("refresh").addEventListener("click", refresh);
   $("update").addEventListener("click", () => action("update_filters", {}, "Filter update started"));
   $("clear-logs").addEventListener("click", () => action("clear_logs", {}, "Log cleared"));
+  $("clear-dns-activity").addEventListener("click", () => action("clear_dns_activity"));
+  $("site-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = event.currentTarget.elements.website;
+    const original = input.value;
+    let domain;
+    try {
+      domain = siteHostname(original);
+    } catch {
+      showSiteStatus("Enter a website domain or an HTTP(S) URL.", true);
+      return;
+    }
+    if (await setSiteBlock(domain, true) && input.value === original) input.value = "";
+  });
+  $("dns-activity-body").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-site-block]");
+    if (button) setSiteBlock(button.dataset.siteBlock, button.dataset.unblock !== "true");
+  });
+  $("blocked-sites").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-custom-domain]");
+    if (button) setSiteBlock(button.dataset.customDomain, false);
+  });
 
   $("download-all").addEventListener("click", () =>
     action("download_all_filters", {}, "Downloading all filter lists"));

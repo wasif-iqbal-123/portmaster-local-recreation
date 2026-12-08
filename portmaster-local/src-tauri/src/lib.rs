@@ -22,6 +22,11 @@ fn get_snapshot(state: State<'_, AppState>) -> Snapshot {
 }
 
 #[tauri::command]
+fn clear_dns_activity(state: State<'_, AppState>) {
+    state.engine.clear_dns_activity();
+}
+
+#[tauri::command]
 fn update_filters(state: State<'_, AppState>) -> Result<(), String> {
     state.engine.update_filters(true)
 }
@@ -321,6 +326,7 @@ pub fn run() {
         .manage(AppState { engine })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            clear_dns_activity,
             update_filters,
             download_all_filters,
             set_settings,

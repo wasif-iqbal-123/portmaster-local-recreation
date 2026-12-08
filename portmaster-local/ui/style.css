@@ -156,6 +156,12 @@ td.small { color: var(--muted); font-size: 12px; }
   margin: 10px 0 16px;
 }
 .form-grid.compact { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+.site-form { grid-template-columns: minmax(0, 1fr) auto; }
+.site-history { max-height: 360px; }
+.site-history th { position: sticky; top: 0; background: var(--panel); }
+.site-history td:first-child { overflow-wrap: anywhere; min-width: 140px; }
+.site-history button { white-space: nowrap; }
+#site-status:empty { display: none; }
 
 label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
 label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }

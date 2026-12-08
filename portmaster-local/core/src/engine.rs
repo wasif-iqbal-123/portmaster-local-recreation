@@ -11,7 +11,7 @@ use crate::monitor::{self, Connection, ProcessInfo};
 use crate::guard::{self, Heartbeat};
 use crate::resolver::{
     answer_ips, blocked_response, build_query, doh_post_with_servers, http_get_with_servers,
-    plain_dns_forward, parse_question, rewrite_id, HttpOptions,
+    plain_dns_forward, parse_question, rewrite_id, HttpOptions, Question,
 };
 use crate::platform;
 use crate::rules::{evaluate, AppRule, Rules};
@@ -27,7 +27,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 mod dns_control;
+mod dns_activity;
 mod listeners;
+use dns_activity::{DnsActivity, DnsHistory};
 use dns_control::DnsTarget;
 use std::thread;
 use std::time::Duration;
@@ -74,6 +76,7 @@ pub struct Snapshot {
     pub filter_category_order: &'static [&'static str],
     pub rules: Rules,
     pub connections: Vec<Connection>,
+    pub dns_activity: Vec<DnsActivity>,
     pub stats: Stats,
     pub logs: Vec<LogEntry>,
     pub firewall_rules: Vec<FirewallRule>,
@@ -108,6 +111,7 @@ struct State {
     rules: Rules,
     index: DomainIndex,
     connections: Vec<Connection>,
+    dns_history: DnsHistory,
     stats: Stats,
     logs: VecDeque<LogEntry>,
     firewall_rules: Vec<FirewallRule>,
@@ -178,6 +182,7 @@ impl Engine {
                 rules,
                 index: DomainIndex::default(),
                 connections: Vec::new(),
+                dns_history: DnsHistory::default(),
                 stats: Stats::default(),
                 logs: VecDeque::new(),
                 firewall_rules: firewall_config.rules,
@@ -324,12 +329,15 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let system_dns_requested = self.dns_requested.load(Ordering::Acquire);
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut connections = state.connections.clone();
+        let dns_activity = state.dns_history.snapshot(&mut connections);
         Snapshot {
             settings: state.settings.clone(),
             sources: state.sources.clone(),
             filter_category_order: FILTER_CATEGORY_ORDER,
             rules: state.rules.clone(),
-            connections: state.connections.clone(),
+            connections,
+            dns_activity,
             stats: state.stats.clone(),
             logs: state.logs.iter().cloned().collect(),
             firewall_rules: state.firewall_rules.clone(),
@@ -416,9 +424,13 @@ impl Engine {
         Ok(result)
     }
 
-    fn save_rules(&self) {
-        let rules = self.state.read().unwrap_or_else(|e| e.into_inner()).rules.clone();
-        let _ = save_json(&self.data_dir.join("rules.json"), &rules);
+    fn edit_rules<T>(&self, edit: impl FnOnce(&mut Rules) -> Result<T, String>) -> Result<T, String> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut rules = state.rules.clone();
+        let result = edit(&mut rules)?;
+        save_json(&self.data_dir.join("rules.json"), &rules)?;
+        state.rules = rules;
+        Ok(result)
     }
 
     fn save_firewall(&self) {
@@ -762,34 +774,30 @@ impl Engine {
 
     pub fn add_custom_domain(&self, action: Action, domain: &str) -> Result<(), String> {
         let domain = normalize_domain(domain).ok_or_else(|| "invalid domain name".to_string())?;
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        match action {
-            Action::Allow => {
-                if !state.rules.custom_allow.contains(&domain) {
-                    state.rules.custom_allow.push(domain);
-                }
+        self.edit_rules(|rules| {
+            let domains = match action {
+                Action::Allow => &mut rules.custom_allow,
+                Action::Block => &mut rules.custom_block,
+            };
+            if !domains.contains(&domain) {
+                domains.push(domain);
             }
-            Action::Block => {
-                if !state.rules.custom_block.contains(&domain) {
-                    state.rules.custom_block.push(domain);
-                }
-            }
-        }
-        drop(state);
-        self.save_rules();
+            Ok(())
+        })?;
         self.rebuild_index();
         Ok(())
     }
 
     pub fn remove_custom_domain(&self, action: Action, domain: &str) -> Result<(), String> {
         let domain = normalize_domain(domain).ok_or_else(|| "invalid domain name".to_string())?;
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        match action {
-            Action::Allow => state.rules.custom_allow.retain(|entry| entry != &domain),
-            Action::Block => state.rules.custom_block.retain(|entry| entry != &domain),
-        }
-        drop(state);
-        self.save_rules();
+        self.edit_rules(|rules| {
+            let domains = match action {
+                Action::Allow => &mut rules.custom_allow,
+                Action::Block => &mut rules.custom_block,
+            };
+            domains.retain(|entry| entry != &domain);
+            Ok(())
+        })?;
         self.rebuild_index();
         Ok(())
     }
@@ -804,14 +812,6 @@ impl Engine {
         if app_match.is_empty() {
             return Err("application name or path is required".to_string());
         }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if state.rules.app_rules.iter().any(|rule| {
-            rule.app_match.eq_ignore_ascii_case(app_match)
-                && rule.action == action
-                && rule.scope == scope
-        }) {
-            return Err("an identical app rule already exists".to_string());
-        }
         let id = format!("app-{}", slug_hash(app_match, action, scope));
         let rule = AppRule {
             id,
@@ -819,22 +819,28 @@ impl Engine {
             action,
             scope,
         };
-        state.rules.app_rules.push(rule.clone());
-        drop(state);
-        self.save_rules();
-        Ok(rule)
+        self.edit_rules(|rules| {
+            if rules.app_rules.iter().any(|rule| {
+                rule.app_match.eq_ignore_ascii_case(app_match)
+                    && rule.action == action
+                    && rule.scope == scope
+            }) {
+                return Err("an identical app rule already exists".to_string());
+            }
+            rules.app_rules.push(rule.clone());
+            Ok(rule)
+        })
     }
 
     pub fn remove_app_rule(&self, id: &str) -> Result<(), String> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let before = state.rules.app_rules.len();
-        state.rules.app_rules.retain(|rule| rule.id != id);
-        if state.rules.app_rules.len() == before {
-            return Err("app rule not found".to_string());
-        }
-        drop(state);
-        self.save_rules();
-        Ok(())
+        self.edit_rules(|rules| {
+            let before = rules.app_rules.len();
+            rules.app_rules.retain(|rule| rule.id != id);
+            if rules.app_rules.len() == before {
+                return Err("app rule not found".to_string());
+            }
+            Ok(())
+        })
     }
 
     pub fn apply_app_firewall(&self, path: &str) -> Result<FirewallRule, String> {
@@ -996,6 +1002,11 @@ impl Engine {
         state.logs.clear();
     }
 
+    pub fn clear_dns_activity(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.dns_history.clear();
+    }
+
     fn process_for(&self, source: SocketAddr, protocol: &str) -> Option<ProcessInfo> {
         if !source.ip().is_loopback() {
             return None;
@@ -1082,25 +1093,47 @@ impl Engine {
     }
 
     pub fn handle_query(&self, query: &[u8], source: Option<SocketAddr>, protocol: &str) -> Vec<u8> {
-        self.resolve_query(query, source, protocol, false, true).0
+        let Some(question) = parse_question(query) else {
+            return servfail_response(query);
+        };
+        let app = source.and_then(|addr| self.process_for(addr, protocol));
+        let (response, blocked) = self.resolve_query(query, &question, app.as_ref(), true);
+        if question.name != dns_control::CANARY && matches!(question.qtype, 1 | 28 | 65) {
+            let result = if blocked {
+                "Blocked"
+            } else {
+                match response.get(3).map(|flags| flags & 15) {
+                    Some(0) => "Allowed",
+                    Some(3) => "Not found",
+                    _ => "DNS error",
+                }
+            };
+            let addresses = if result == "Allowed" {
+                answer_ips(&response)
+            } else {
+                Vec::new()
+            };
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.dns_history.record(question.name, app.map(|app| app.name), result, addresses);
+        }
+        response
     }
 
     /// Returns the response and whether Portmaster blocked the query.
     pub fn handle_mobile_query(&self, query: &[u8], upstream_ready: bool) -> (Vec<u8>, bool) {
-        self.resolve_query(query, None, "vpn", true, upstream_ready)
+        let Some(question) = parse_question(query) else {
+            return (servfail_response(query), false);
+        };
+        self.resolve_query(query, &question, None, upstream_ready)
     }
 
     fn resolve_query(
         &self,
         query: &[u8],
-        source: Option<SocketAddr>,
-        protocol: &str,
-        honor_manual_block: bool,
+        question: &Question,
+        app: Option<&ProcessInfo>,
         upstream_ready: bool,
     ) -> (Vec<u8>, bool) {
-        let Some(question) = parse_question(query) else {
-            return (servfail_response(query), false);
-        };
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             state.stats.queries += 1;
@@ -1108,30 +1141,27 @@ impl Engine {
         if question.name == dns_control::CANARY {
             return (blocked_response(query, question.end, 0), false);
         }
-        let app = source.and_then(|addr| self.process_for(addr, protocol));
         let decision = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if honor_manual_block
-                && state.rules.custom_block.iter().any(|domain| {
-                    question.name == *domain
-                        || question.name.strip_suffix(domain)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                })
-            {
+            if state.rules.custom_block.iter().any(|domain| {
+                question.name == *domain
+                    || question.name.strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }) {
                 drop(state);
-                self.note_block(&question.name, "manually blocked domain", None);
+                self.note_block(&question.name, "manually blocked domain", app);
                 return (blocked_response(query, question.end, 3), true);
             }
             evaluate(
                 &state.index,
                 &state.rules,
                 state.settings.default_action,
-                app.as_ref(),
+                app,
                 &question.name,
             )
         };
         if decision.action == Action::Block {
-            self.note_block(&question.name, &decision.reason, app.as_ref());
+            self.note_block(&question.name, &decision.reason, app);
             return (blocked_response(query, question.end, 3), true);
         }
         if !upstream_ready {
@@ -1146,7 +1176,7 @@ impl Engine {
                         .any(|ip| state.index.ip_match(ip) == Some(DomainMatch::Block))
                 };
                 if blocked_ip {
-                    self.note_block_ip(&question.name, app.as_ref());
+                    self.note_block_ip(&question.name, app);
                     return (blocked_response(query, question.end, 3), true);
                 }
                 {
@@ -1635,7 +1665,37 @@ mod tests {
         assert_eq!(snapshot.stats.blocked, 1);
         assert_eq!(snapshot.stats.forwarded, 0);
         assert!(snapshot.logs.iter().any(|entry| entry.level == "blocked"));
+        let activity = serde_json::to_value(snapshot.dns_activity).unwrap();
+        assert_eq!(activity[0]["domain"], "ads.example.com");
+        assert_eq!(activity[0]["result"], "Blocked");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_site_block_wins_over_allow_rules_and_is_reversible() {
+        let dir = crate::test_dir().join("desktop-site-block");
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Engine::load_from(dir.clone());
+        engine.add_custom_domain(Action::Allow, "example.com").unwrap();
+        engine.add_custom_domain(Action::Block, "blocked.example.com").unwrap();
+        let browser = ProcessInfo {
+            pid: 1234,
+            name: "brave".into(),
+            path: "/usr/bin/brave".into(),
+        };
+        engine.add_app_rule("brave", Action::Allow, Scope::All).unwrap();
+        let rule_applies = |engine: &Engine, domain| {
+            let query = make_query(domain);
+            let question = parse_question(&query).unwrap();
+            engine.resolve_query(&query, &question, Some(&browser), false).1
+        };
+        let engine = Engine::load_from(dir.clone());
+        assert!(rule_applies(&engine, "www.blocked.example.com"));
+        assert!(!rule_applies(&engine, "safe.example.com"));
+        engine.remove_custom_domain(Action::Block, "blocked.example.com").unwrap();
+        let engine = Engine::load_from(dir.clone());
+        assert!(!rule_applies(&engine, "www.blocked.example.com"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
